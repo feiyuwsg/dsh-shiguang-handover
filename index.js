@@ -281,10 +281,14 @@ export function apply(ctx) {
           if (mins > 24 * 60) bump('warn');
         }
 
-        const beatFile = path.join(target, '状态', '心跳.log');
+        const beatCandidates = [
+          path.join(target, '内容', '我', '状态', '心跳.log'),
+          path.join(target, '状态', '心跳.log'),
+        ];
+        const beatFile = beatCandidates.find((p) => fs.existsSync(p)) || beatCandidates[0];
         const beatStat = fs.existsSync(beatFile) ? fs.statSync(beatFile) : null;
         if (!beatStat) {
-          out.push('[黄] 心跳：还没有 状态/心跳.log（还没跑起来过）');
+          out.push('[黄] 心跳：还没有 心跳.log（内容/我/状态/ 或 状态/ 都没有，还没跑起来过）');
           bump('warn');
         } else {
           const mins = Math.round((Date.now() - beatStat.mtimeMs) / 60000);
