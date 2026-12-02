@@ -1,4 +1,4 @@
 - insert:
     - id: persona-runtime
-      name: '@local/persona-runtime'
+      name: dsh-shiguang-handover
       config: {}
