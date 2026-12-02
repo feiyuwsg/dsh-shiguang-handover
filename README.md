@@ -13,10 +13,11 @@ A small DeepSeek Harness plugin that gives an agent three habits:
 ## 安装
 
 ```bash
-dsh plugin --profile web add dsh-shiguang-handover
+dsh plugin --profile web add https://codeload.github.com/feiyuwsg/dsh-shiguang-handover/tar.gz/refs/heads/main
 ```
 
-装完重启一次 DSH。桌面版在插件面板里也能直接装。
+装完重启一次 DSH，三个工具就出现在工具列表里。
+别用 github: 写法，pnpm 对 git 依赖要 allowBuilds 放行，普通人会卡住。
 
 ## 用法
 
