@@ -3,7 +3,7 @@
   "version": "0.7.0",
   "private": false,
   "type": "module",
-  "description": "AI 换个对话就把你忘了。这个插件让它收工写三行交接、记住你的原话，下次开口先读再答。",
+  "description": "让它像同事一样收工，也像同事一样开工——你的 AI 换个对话，不该把昨天忘掉。",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
