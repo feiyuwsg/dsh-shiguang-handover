@@ -1,9 +1,9 @@
 {
   "name": "dsh-shiguang-handover",
-  "version": "0.1.1",
+  "version": "0.6.0",
   "private": false,
   "type": "module",
-  "description": "人格运行包：给 AI 一副不会忘的骨架——交接三行、清单与白名单、一次体检。",
+  "description": "人格运行包：给 AI 一副不会忘的骨架——交接三行、清单与白名单、十二条体检、空记忆舱与空情绪账、可关的瞬时情绪（关键词零调用＋半衰期曲线）。",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
@@ -31,7 +31,8 @@
     "docs",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "_selftest_run.mjs"
   ],
   "dsh": {
     "bundle": {
