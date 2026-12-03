@@ -1,6 +1,6 @@
 {
   "name": "dsh-shiguang-handover",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "type": "module",
   "description": "人格运行包：给 AI 一副不会忘的骨架——交接三行、清单与白名单、一次体检。",
