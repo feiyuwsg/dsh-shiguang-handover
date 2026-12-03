@@ -1,9 +1,9 @@
 {
   "name": "dsh-shiguang-handover",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": false,
   "type": "module",
-  "description": "人格运行包：给 AI 一副不会忘的骨架——交接三行、清单与白名单、十二条体检、空记忆舱与空情绪账、可关的瞬时情绪（关键词零调用＋半衰期曲线）。",
+  "description": "AI 换个对话就把你忘了。这个插件让它收工写三行交接、记住你的原话，下次开口先读再答。",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
