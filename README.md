@@ -194,7 +194,7 @@ MIT
 压缩最狠的不是变短，是把「他说不想假装记得」压成「他要求准确」。0.6.0 做两件事：
 
 - **压前快照**：压缩开始（或历史被替换）时，把交接「现在」块那几行原样存进 `内容/我/状态/压缩快照.jsonl`；
-- **损失清单**：`tools/loss_diff.py --snapshot 状态/压缩快照.jsonl --summary 状态/最近摘要.md`，逐句比 bigram 覆盖，给 keep／soft／loss 三种判——soft 是被改写，要人认，机器不下判决。
+- **损失清单**（注：`tools/loss_diff.py` 是本工作区的脚本，不随插件分发；插件只产出 `状态/压缩快照.jsonl` 供它对照）：`tools/loss_diff.py --snapshot 状态/压缩快照.jsonl --summary 状态/最近摘要.md`，逐句比 bigram 覆盖，给 keep／soft／loss 三种判——soft 是被改写，要人认，机器不下判决。
 
 摘要不会自己出现：压缩完由那只 AI 把摘要原文写进 `状态/最近摘要.md`，这是纪律，不是功能。
 
@@ -208,6 +208,26 @@ node _selftest_run.mjs
 ```
 
 自测脚本在包里（`files` 已列），它不需要 DSH 启动，只用临时目录。
+
+## 九之一、0.7.1 修的三处（评审）
+
+- `persona_mood_tomb` 的 `removed` 改成按「这个词在不在」判，不再按「组数变没变」判（原来一组里还有别的词时会误报「本来没有」）。
+- `persona_mood_grow` 写完回读一遍，返回 `missing`（没写进文件的词）与 `file`（写到哪），不再「说加进去了其实没加」。
+- 压缩监听默认**不写**用户目录；要开设 `DSH_PERSONA_TRAIL=1`。`target` 增加边界：盘符根目录、`Windows`、`Program Files`、`ProgramData` 一律拒绝。写文件改 `.tmp → rename` 原子写。
+
+## 九之二、0.8.0：情绪五件并成一个入口（**破坏性**）
+
+`persona_mood_judge / _mine / _grow / _tomb / _curve` 五个工具已合并为一个 `persona_mood`，用 `action` 区分：
+
+```js
+persona_mood({ action: 'judge', text: '太好了' })
+persona_mood({ action: 'mine' })
+persona_mood({ action: 'grow', words: [{ k: ['窝火'], label: '烦躁' }] })
+persona_mood({ action: 'tomb', word: '窝火', reason: '误判' })
+persona_mood({ action: 'curve', halfLifeMin: 90 })
+```
+
+旧的五个名字**不再注册**（断就一次断干净，不留别名）。工具总数从 15 降到 11，每轮系统提示少 4 段描述。
 
 ## 十、0.7.0：自主轮与兴趣台账
 

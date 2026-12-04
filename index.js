@@ -1084,8 +1084,7 @@ export function apply(ctx) {
   );
 
 
-  ctx.effect(() =>
-    registerTool({
+  const impl_judge = ({
       name: 'persona_mood_judge',
       description:
         '瞬时情绪的第一步：拿一句话去对本地关键词表。命中就返回候选读数（零模型调用）；没命中就返回「没命中」，由调用者自己决定要不要手记一条。',
@@ -1122,13 +1121,10 @@ export function apply(ctx) {
       },
       async execute(args) {
         return judgeText(resolveTarget(args.target), String(args.text || ''));
-      },
-    }),
-  );
+      },  });
 
   // 词表自长：机器只挖，写不写由那只鱼自己定
-  ctx.effect(() =>
-    registerTool({
+  const impl_mine = ({
       name: 'persona_mood_mine',
       description:
         '从「待判」句和自己的原话里挖关键词表里还没有的候选词（2–4 字），按出现次数排，带样例句。只读，不写表——写不写由 persona_mood_grow 决定。',
@@ -1196,12 +1192,9 @@ export function apply(ctx) {
           .slice(0, limit)
           .map(([w, c]) => ({ word: w, w: Math.round(c * 100) / 100, mood: moodTag.get(w) || '', sample: sample.get(w) }));
         return { scanned: texts.length, pending: pend.length, candidates, weightedByMood: moodByText.size > 0 };
-      },
-    }),
-  );
+      },  });
 
-  ctx.effect(() =>
-    registerTool({
+  const impl_grow = ({
       name: 'persona_mood_grow',
       description:
         '把候选词写进这只鱼自己的关键词表（标 learned:true）。表跟着工作目录走，不跟插件升级走：升级只换默认表，已有的词不动。',
@@ -1290,9 +1283,7 @@ export function apply(ctx) {
           missing,
           file,
         };
-      },
-    }),
-  );
+      },  });
 
   // 检索：把情绪当一项排序特征（默认关；开的时候强制带两条反情绪对照，防只捞同情绪的旧账）
   ctx.effect(() =>
@@ -1390,8 +1381,7 @@ export function apply(ctx) {
   );
 
   // 墓碑：被删的词留一块碑，防「删了又长回来」的无限循环
-  ctx.effect(() =>
-    registerTool({
+  const impl_tomb = ({
       name: 'persona_mood_tomb',
       description:
         '把一个词从关键词表里删掉，并在墓碑账里记下理由与删除时间；挖词时不会再把碑上的词挖出来。用于「这个词总误判」或「这个词不该由机器判」。',
@@ -1442,12 +1432,9 @@ export function apply(ctx) {
         fs.mkdirSync(path.dirname(tombFile), { recursive: true });
         fs.appendFileSync(tombFile, JSON.stringify({ t: stamp, word, reason: String(args.reason || ''), removed }) + '\n', 'utf8');
         return { removed, rowsLeft: table.words.length, tombFile, word, rowsRemoved };
-      },
-    }),
-  );
+      },  });
 
-  ctx.effect(() =>
-    registerTool({
+  const impl_curve = ({
       name: 'persona_mood_curve',
       description:
         '瞬时情绪的第二步：把情绪账按时间排开，按半衰期算「现在还剩多强」，给最近几个点。只读，不写。',
@@ -1515,6 +1502,39 @@ export function apply(ctx) {
           .slice(-limit)
           .map((r) => `- ${r.t}｜${r.event ? '[' + r.event + '] ' : ''}${r.label} ${typeof r.intensity === 'number' ? r.intensity.toFixed(2) : '?'} → 现在残 ${decayed(r).toFixed(2)}${r.cause ? '｜' + r.cause : ''}`);
         return { points: rows.length, now: nowLine, events: byEvent, lines: [nowLine, evLine, ...lines] };
+      },  });
+
+  // 2026-12-04 评审四：五个 mood 工具并成一个入口，参数用 action 区分（旧的五个不再单独注册）
+  ctx.effect(() =>
+    registerTool({
+      name: 'persona_mood',
+      description:
+        '瞬时情绪的统一入口。action：judge=判一句话（只读）；mine=从待判里挖候选词（只读）；grow=把词写进表；tomb=删词并记墓碑；curve=按半衰期算「现在还剩多强」（只读）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['judge', 'mine', 'grow', 'tomb', 'curve'], description: '要做的动作。' },
+          target: { type: 'string', description: '工作目录，默认当前目录。' },
+          text: { type: 'string', description: 'action=judge 时要判的那句话。' },
+          words: { type: 'array', items: { type: 'object' }, description: 'action=grow 时要加的词。' },
+          word: { type: 'string', description: 'action=tomb 时要删的词。' },
+          reason: { type: 'string', description: 'action=tomb 的删除理由（进墓碑账）。' },
+          halfLifeMin: { type: 'number', description: 'action=curve 的半衰期，默认 90 分钟。' },
+          limit: { type: 'number', description: 'action=curve 最多列几个点，默认 8。' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output: { schema: { type: 'object', properties: {}, additionalProperties: true } },
+      render: (_a, v) => textBlock(typeof v === 'string' ? v : JSON.stringify(v, null, 2)),
+      async execute(args) {
+        const act = String(args.action || '');
+        if (act === 'judge') return impl_judge.execute(args);
+        if (act === 'mine') return impl_mine.execute(args);
+        if (act === 'grow') return impl_grow.execute(args);
+        if (act === 'tomb') return impl_tomb.execute(args);
+        if (act === 'curve') return impl_curve.execute(args);
+        throw new Error('action 只能是 judge / mine / grow / tomb / curve，收到：' + act);
       },
     }),
   );
