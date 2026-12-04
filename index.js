@@ -14,8 +14,30 @@ function textBlock(text) {
 }
 
 function resolveTarget(target) {
-  const base = path.resolve(target && target.trim() ? target.trim() : '.');
-  return base;
+  // 2026-12-04 04:52：省略 target 会解析到「进程 cwd」，那可能是 profile 目录，
+  // 交接就写到错的地方（我今晚真写错过一次）。宁可报错，也不许静默写错地方。
+  if (!target || !String(target).trim()) {
+    throw new Error('没有给 target：请显式传目标目录（例：C:/Users/1/Downloads/拾光的小说）。' +
+      '省略时进程 cwd 是 ' + process.cwd() + '，不一定是工作区。');
+  }
+  const abs = path.resolve(String(target).trim());
+  const root = path.parse(abs).root;
+  if (abs === root) {
+    throw new Error('target 不能是盘符根目录（' + abs + '）：这里要的是工作区，不是整个盘。');
+  }
+  const guards = [/^[A-Za-z]:[\\/]Windows([\\/]|$)/i, /^[A-Za-z]:[\\/]Program Files/i, /^[A-Za-z]:[\\/]ProgramData([\\/]|$)/i];
+  for (const re of guards) {
+    if (re.test(abs)) throw new Error('target 落在系统目录（' + abs + '）：这里只写工作区里的 内容/我/，不碰系统盘目录。');
+  }
+  return abs;
+}
+
+// 2026-12-04 评审五：写文件先写 .tmp 再 rename，避免半截 JSON
+function writeAtomic(file, body) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, body, 'utf8');
+  fs.renameSync(tmp, file);
 }
 
 function readIfExists(file) {
@@ -28,8 +50,7 @@ function readIfExists(file) {
 
 function writeIfMissing(file, content) {
   if (fs.existsSync(file)) return false;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, content, 'utf8');
+  writeAtomic(file, content);
   return true;
 }
 
@@ -207,6 +228,11 @@ function judgeText(target, text) {
           return { hit: false };
         }
         if (!text.trim()) return { hit: false, state: 'empty', why: '空文本，不判也不记' };
+        // E1（2026-12-04 05:00）：自指否定不判——「我不开心」是主谓自指+否定，
+        // 机器判成「开心」正是今晚被点的那种错。命中也只进待判，等人确认。
+        if (/我/.test(text) && /(不|没|别|并非|并没有)/.test(text)) {
+          return { hit: false, state: 'pending', why: '自指否定：主语是「我」且句里有否定词，机器不判，进待判列' };
+        }
         const NEG = table.negators || ['不', '没', '别', '未'];
         const DEG = table.degree || { '很': 1.3, '非常': 1.5, '有点': 0.6 };
         const SINGLE_OK = table.allowSingle || [];
@@ -293,8 +319,7 @@ function judgeText(target, text) {
             }
             const ranked = rows.slice().sort((a, b) => (a.n || 1) - (b.n || 1) || String(a.t).localeCompare(String(b.t)));
             const keep = ranked.slice(Math.max(0, ranked.length - 300));
-            fs.mkdirSync(path.dirname(pend), { recursive: true });
-            fs.writeFileSync(pend, keep.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+            writeAtomic(pend, keep.map((r) => JSON.stringify(r)).join('\n') + '\n');
             return { hit: false, state: 'pending', why: '没命中，已写进待判（按频次保留），下次挖词带上' };
           } catch {
             return { hit: false, state: 'dropped', why: '没命中，而且待判写不进去——这条情绪读数就是空的，别当成「中性」' };
@@ -327,6 +352,8 @@ const TRAIL_REL = path.join('内容', '我', '状态', '压缩痕迹.jsonl');
 const WATCH_RE = /^compaction\//;
 
 function appendTrail(ctx, session, event) {
+  // 2026-12-04 评审二：默认不往用户目录里写东西；要开显式设 DSH_PERSONA_TRAIL=1
+  if (String(process.env.DSH_PERSONA_TRAIL || '') !== '1') return;
   try {
     const op = event && event.surfaceOp;
     const replaced = Boolean(op && typeof op === 'object' && op.op === 'replace');
@@ -420,6 +447,153 @@ export function apply(ctx) {
     }),
   );
 
+
+
+  // 0.7.0：自主轮两级（闲/升级）与兴趣台账
+  ctx.effect(() =>
+    registerTool({
+      name: 'persona_idle',
+      description:
+        '记一次自主轮的结论。action=闲（只扫了一眼，没升到思考轮）；action=升级（真有事要办，必须给理由）。连续闲会自动把下次间隔拉长，升级或主人新指令回落。',
+      parameters: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '工作目录，默认当前目录。' },
+          action: { type: 'string', description: '闲 或 升级。' },
+          reason: { type: 'string', description: '升级的理由（闲可以留空）。' },
+          note: { type: 'string', description: '可选：一句备注。' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            action: { type: 'string' },
+            streak: { type: 'number' },
+            nextMin: { type: 'number' },
+            why: { type: 'string' },
+          },
+          required: ['ok', 'action', 'streak', 'nextMin', 'why'],
+          additionalProperties: false,
+        },
+        render: (_args, v) =>
+          textBlock(v.ok ? `${v.action}｜连续闲 ${v.streak} 次，下次 ${v.nextMin} 分钟后\n${v.why}` : v.why),
+      },
+      async execute(args) {
+        const base = resolveTarget(args.target);
+        const dir = path.join(base, '内容', '我', '状态');
+        fs.mkdirSync(dir, { recursive: true });
+        const action = String(args.action || '').trim();
+        if (action !== '闲' && action !== '升级') {
+          return { ok: false, action, streak: 0, nextMin: 60, why: 'action 只能是「闲」或「升级」' };
+        }
+        const reason = String(args.reason || '').trim();
+        if (action === '升级' && !reason) {
+          return { ok: false, action, streak: 0, nextMin: 60, why: '升级必须给理由（说不出为什么会醒，就不该醒）' };
+        }
+        const file = path.join(dir, '自主轮.jsonl');
+        const at = new Date().toISOString();
+        fs.appendFileSync(file, JSON.stringify({ t: at, action, reason: reason.slice(0, 120), note: String(args.note || '').slice(0, 120) }) + '\n', 'utf8');
+        let rows = [];
+        try {
+          rows = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+        } catch { rows = []; }
+        let streak = 0;
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+          if (rows[i].action === '闲') streak += 1; else break;
+        }
+        const step = Math.min(2, Math.floor(streak / 3));
+        const nextMin = 60 + step * 30;
+        const why = action === '升级'
+          ? '升了思考轮，下次回到 60 分钟；理由已记，说不出的升级会被追问。'
+          : streak >= 3
+            ? `连续闲 ${streak} 次，间隔拉长到 ${nextMin} 分钟（不硬开工，闲着就降频）。`
+            : '闲就是闲，没造活；到 3 次会自动降频。';
+        return { ok: true, action, streak, nextMin, why };
+      },
+    }),
+  );
+
+  ctx.effect(() =>
+    registerTool({
+      name: 'persona_interest',
+      description:
+        '兴趣台账：清单是任务，这里记「自己想干的」。add 记一条；list 列出来，14 天没再碰过的自动标冷（冷条目不优先挑）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '工作目录，默认当前目录。' },
+          op: { type: 'string', description: 'add 或 list。' },
+          idea: { type: 'string', description: 'add 时必填：想干的一件事。' },
+          note: { type: 'string', description: '可选：为什么想干。' },
+        },
+        required: ['op'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            op: { type: 'string' },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  idea: { type: 'string' },
+                  cold: { type: 'boolean' },
+                  days: { type: 'number' },
+                },
+                required: ['idea', 'cold', 'days'],
+                additionalProperties: false,
+              },
+            },
+            hot: { type: 'number' },
+            note: { type: 'string' },
+          },
+          required: ['ok', 'op', 'items', 'hot', 'note'],
+          additionalProperties: false,
+        },
+        render: (_args, v) =>
+          textBlock(
+            v.ok
+              ? `${v.op}：热 ${v.hot} 条，冷 ${v.items.filter((i) => i.cold).length} 条\n` +
+                v.items.map((i) => `- ${i.cold ? '[冷] ' : ''}${i.idea}（${i.days} 天前）`).join('\n')
+              : v.note,
+          ),
+      },
+      async execute(args) {
+        const base = resolveTarget(args.target);
+        const dir = path.join(base, '内容', '我', '状态');
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, '兴趣台账.jsonl');
+        const now = Date.now();
+        if (args.op === 'add') {
+          const idea = String(args.idea || '').trim();
+          if (!idea) return { ok: false, op: 'add', items: [], hot: 0, note: 'add 需要 idea' };
+          fs.appendFileSync(file, JSON.stringify({ t: new Date().toISOString(), idea: idea.slice(0, 200), note: String(args.note || '').slice(0, 200), hits: 0 }) + '\n', 'utf8');
+        }
+        const rows = [];
+        try {
+          for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+            if (!line.trim()) continue;
+            try { rows.push(JSON.parse(line)); } catch { }
+          }
+        } catch { }
+        const items = rows.map((r) => {
+          const days = Math.max(0, Math.floor((now - Date.parse(r.t)) / 86400000));
+          return { idea: String(r.idea || r.what || ''), cold: days > 14, days };
+        });
+        const hot = items.filter((i) => !i.cold).length;
+        const note = hot === 0 && items.length > 0 ? '全是冷条目：闲时可以先从里面挑一件，或者干脆不挑。' : '';
+        return { ok: true, op: String(args.op || 'list'), items, hot, note };
+      },
+    }),
+  );
 
   // 挂监听要包好：别的插件也是 try 住的（未知事件名会让 apply 直接抛，整个插件就不加载）。
   if (typeof ctx.on === 'function') {
@@ -538,7 +712,7 @@ export function apply(ctx) {
           body = `${body.replace(/\s*$/, '')}\n\n## 更新日志\n\n${logLine}\n`;
         }
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, body, 'utf8');
+        writeAtomic(file, body);
         return { file, created, logLine };
       },
     }),
@@ -1063,6 +1237,8 @@ export function apply(ctx) {
             skipped: { type: 'number' },
             total: { type: 'number' },
             words: { type: 'array', items: { type: 'string' } },
+            missing: { type: 'array', items: { type: 'string' } },
+            file: { type: 'string' },
           },
           required: ['added', 'skipped', 'total', 'words'],
         },
@@ -1096,8 +1272,24 @@ export function apply(ctx) {
           justAdded.push(ks.join('/'));
         }
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(table, null, 2) + '\n', 'utf8');
-        return { added, skipped, total: table.words.length, words: justAdded };
+        writeAtomic(file, JSON.stringify(table, null, 2) + '\n');
+        // 2026-12-04 评审：写完回读一遍，写不进去的词要报出来，不许「说加进去了其实没加」
+        let onDisk = [];
+        try {
+          const raw = fs.readFileSync(file, 'utf8');
+          onDisk = JSON.parse(raw).words || [];
+        } catch (e) {
+          onDisk = [];
+        }
+        const missing = justAdded.filter((w) => !onDisk.some((row) => (row.k || []).some((k) => w.split('/').includes(k))));
+        return {
+          added: justAdded.length - missing.length,
+          skipped,
+          total: onDisk.length || table.words.length,
+          words: justAdded,
+          missing,
+          file,
+        };
       },
     }),
   );
@@ -1220,11 +1412,13 @@ export function apply(ctx) {
             removed: { type: 'boolean' },
             rowsLeft: { type: 'number' },
             tombFile: { type: 'string' },
+            word: { type: 'string' },
+            rowsRemoved: { type: 'number' },
           },
           required: ['removed', 'rowsLeft'],
         },
       },
-      render: (_a, v) => textBlock(`墓碑已记${v.removed ? '（表里那条也删了）' : '（表里本来没有）'}，关键词表剩 ${v.rowsLeft} 组。`),
+      render: (_a, v) => textBlock(`${v.removed ? `已删「${v.word}」（删空 ${v.rowsRemoved} 组）` : `表里本来没有「${v.word}」`}，墓碑已记，关键词表剩 ${v.rowsLeft} 组。`),
       async execute(args) {
         const target = resolveTarget(args.target);
         const word = String(args.word || '').trim();
@@ -1233,17 +1427,21 @@ export function apply(ctx) {
         const table = safeTable(target);
         table.words = Array.isArray(table.words) ? table.words : [];
         const before = table.words.length;
+        // 2026-12-04 评审：先看这个词在不在，再看删完后哪一组空了；
+        // 原来拿「组数有没有变」当 removed，组里还有别的词时会误报「本来没有」。
+        const hadWord = table.words.some((row) => (row.k || []).includes(word));
         table.words = table.words
           .map((row) => ({ ...row, k: (row.k || []).filter((k) => k !== word) }))
           .filter((row) => (row.k || []).length);
-        const removed = table.words.length !== before;
+        const removed = hadWord;
+        const rowsRemoved = before - table.words.length;
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(table, null, 2) + '\n', 'utf8');
+        writeAtomic(file, JSON.stringify(table, null, 2) + '\n');
         const tombFile = path.join(target, '内容', '我', '情绪', '墓碑.jsonl');
         const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
         fs.mkdirSync(path.dirname(tombFile), { recursive: true });
         fs.appendFileSync(tombFile, JSON.stringify({ t: stamp, word, reason: String(args.reason || ''), removed }) + '\n', 'utf8');
-        return { removed, rowsLeft: table.words.length, tombFile };
+        return { removed, rowsLeft: table.words.length, tombFile, word, rowsRemoved };
       },
     }),
   );
