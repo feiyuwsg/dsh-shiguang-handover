@@ -1,6 +1,6 @@
 {
   "name": "dsh-shiguang-handover",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "private": false,
   "type": "module",
   "description": "让它像同事一样收工，也像同事一样开工——你的 AI 换个对话，不该把昨天忘掉；附带情绪账（状态、停点、存根）。",

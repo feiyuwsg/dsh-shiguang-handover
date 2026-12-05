@@ -1,0 +1,484 @@
+/**
+ * 情绪账（dsh-mood-ledger）
+ *
+ * 自己启动、自己触发、自己收尾：不要求角色记得写任何东西。
+ * 每个模型步骤前，从会话历史里扫出本轮证据（工具失败、工具数、产出字数），
+ * 生成一行事实句注入；每轮结束把指针写进本账；每 7 天写一份周报。
+ */
+
+import { existsSync, mkdirSync, appendFileSync, readFileSync, writeFileSync, renameSync, readdirSync, copyFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { homedir } from 'node:os'
+import { randomUUID, createHash } from 'node:crypto'
+import { judgeTurn, impactOf, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop } from './logic.js'
+
+/** 不依赖 dsh-llm 的包解析：按 createUserMessage 的形状自己造，冻结后交回。 */
+function userMessage(text) {
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'mood-ledger', form: 'snapshot', sections: [{ name: 'mood-ledger', text }] },
+  })
+}
+
+export const name = 'mood-ledger'
+export const inject = ['agents']
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+function homeDir() {
+  return process.env.DSH_HOME ?? join(homedir(), '.dsh')
+}
+
+function dataDir() {
+  const dir = join(homeDir(), 'dsh-mood-ledger')
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function readRows(dir) {
+  const file = join(dir, 'ledger.jsonl')
+  if (!existsSync(file)) return []
+  const out = []
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue
+    try {
+      out.push(JSON.parse(line))
+    } catch {
+      // 截断行（进程被杀留下的半行）直接跳过，不让它毁掉整本账
+    }
+  }
+  return out
+}
+
+function appendRow(dir, row) {
+  appendFileSync(join(dir, 'ledger.jsonl'), JSON.stringify(row) + '\n', 'utf8')
+}
+
+function contentLen(data) {
+  let n = 0
+  for (const part of data?.content ?? []) {
+    if (part?.type === 'text' && typeof part.text === 'string') n += part.text.length
+  }
+  return n
+}
+
+/** 从后往前扫到本轮 turn/start，只数本轮。 */
+export function scanTurn(agent, turn) {
+  const stats = { errors: 0, tools: 0, chars: 0, ms: 0, reasoning: '', assistant: '', userText: '' }
+  let start = null
+  const seq = agent?.session?.seq ?? 0
+  for (let i = seq - 1; i >= 0; i -= 1) {
+    const ev = agent.session.eventAt(i)
+    if (!ev) continue
+    if (ev.type === 'turn/start' && ev.data?.turn === turn) {
+      start = ev.time
+      break
+    }
+    if (ev.type === 'tool/result') {
+      stats.tools += 1
+      if (ev.data?.isError === true) stats.errors += 1
+    } else if (ev.type === 'user/message') {
+      for (const part of ev.data?.message?.content ?? []) {
+        if (part?.type === 'text' && typeof part.text === 'string' && stats.userText.length < 400) {
+          stats.userText += part.text + '\n'
+        }
+      }
+    } else if (ev.type === 'assistant/message') {
+      stats.chars += contentLen(ev.data?.message ?? ev.data)
+      for (const part of ev.data?.message?.content ?? []) {
+        if (part?.type === 'text' && typeof part.text === 'string' && stats.assistant.length < 3000) {
+          stats.assistant += part.text + '\n'
+        }
+        if (part?.type === 'reasoning' && typeof part.text === 'string' && stats.reasoning.length < 3000) {
+          stats.reasoning += part.text + '\n'
+        }
+      }
+    }
+  }
+  if (start != null) stats.ms = Date.now() - start
+  return stats
+}
+
+function writeWeekly(dir, now) {
+  const rows = readRows(dir)
+  const sum = summarizeWeek(rows, now)
+  const day = new Date(now).toISOString().slice(0, 10)
+  const file = join(dir, 'weekly.md')
+  try {
+    writeFileSync(file, renderWeekly(sum, day), 'utf8')
+  } catch {
+    // 写不了周报不影响注入
+  }
+  return sum
+}
+
+function loadState(dir) {
+  try {
+    const raw = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+    return { v: Number(raw.v ?? 0), a: Number(raw.a ?? 0.3), d: Number(raw.d ?? 0), t: Number(raw.t ?? 0), ctl: raw.ctl && typeof raw.ctl === 'object' ? raw.ctl : {} }
+  } catch {
+    return { v: 0, a: 0.3, d: 0, t: 0, ctl: {} }
+  }
+}
+
+function saveState(dir, mood, ctl = {}) {
+  try {
+    const keep = {}
+    for (const k of ['injections','negStreak','streakStart','lastTurnAt','stopAnnounced','renewRemindedAt','renewRemindCount','renewRemindDate','lastStopEff','moodStop','lastWeeklyAt']) {
+      if (ctl[k] !== undefined) keep[k] = ctl[k]
+    }
+    const tmp = join(dir, 'state.json.tmp')
+    writeFileSync(tmp, JSON.stringify({ v: mood.v, a: mood.a, d: mood.d, t: mood.t, ctl: keep }))
+    renameSync(tmp, join(dir, 'state.json'))
+  } catch (err) {
+    appendRow(dir, { type: 'state-error', t: Date.now(), why: String(err?.message ?? err) })
+  }
+}
+
+function loadConfig(base) {
+  const d = { stopBase: '04:00', earlyMin: 60, extraMin: 30, negLimit: 3, vLimit: -0.4, bucket: 'session' }
+  try {
+    const raw = JSON.parse(readFileSync(join(base, 'config.json'), 'utf8'))
+    return { ...d, ...raw }
+  } catch { return d }
+}
+
+/** 桶粒度：session = 每个对话一份状态，长期账仍共用（2026-12-05 21:26 他定）。 */
+function sessionDir(dir, agent, cfg) {
+  if (cfg.bucket !== 'session') return dir
+  const sid = String(agent?.session?.id ?? agent?.id ?? 'unknown')
+  const h = createHash('sha1').update(sid).digest('hex').slice(0, 10)
+  const d = join(dir, 'sessions', h)
+  try { mkdirSync(d, { recursive: true }) } catch {}
+  return d
+}
+
+function loadLexicon(dir) {
+  try {
+    const p = join(dir, 'lexicon.json')
+    if (!existsSync(p)) return { nouns: [], tendencies: [], version: '' }
+    const d = JSON.parse(readFileSync(p, 'utf8'))
+    return { nouns: Array.isArray(d.nouns) ? d.nouns : [], tendencies: Array.isArray(d.tendencies) ? d.tendencies : [], version: d.version ?? '' }
+  } catch { return { nouns: [], tendencies: [], version: '' } }
+}
+
+
+function loadBaseWords() {
+  try {
+    const root = fileURLToPath(new URL('..', import.meta.url))
+    let d = null
+    for (const p of [join(root, 'data', 'base-words.json'), join(root, 'mood', 'data', 'base-words.json')]) {
+      try { d = JSON.parse(readFileSync(p, 'utf8')); break } catch {}
+    }
+    if (!d) return []
+    // 兼容两种格式：纯字符串数组，或 { words: [{w}] }
+    const list = Array.isArray(d) ? d : (d.words ?? [])
+    return list.map((x) => (typeof x === 'string' ? x : x?.w)).filter((w) => typeof w === 'string' && w.length >= 2)
+  } catch { return [] }
+}
+
+/** 描述句原样保留（renderState 已经截断过，这里只做空格归一）。 */
+function keepDescriptive(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function loadWordCounts(dir) {
+  try { return JSON.parse(readFileSync(join(dir, 'words.json'), 'utf8')) } catch { return {} }
+}
+
+function saveWordCounts(dir, counts) {
+  try {
+    const tmp = join(dir, 'words.json.tmp')
+    writeFileSync(tmp, JSON.stringify(counts))
+    renameSync(tmp, join(dir, 'words.json'))
+  } catch { /* 计数丢了不影响判档 */ }
+}
+
+/** 情绪账：作为骨架的一部分安装（0.9.0 合并，不再单独成插件）。 */
+export function installMood(ctx) {
+  const base = dataDir()
+  const baseWords = loadBaseWords()
+  const lexicon = loadLexicon(base)
+  const cfg = loadConfig(base)
+
+  /** 一条鱼一份账：按 agent id（有）或工作区路径（无）分桶，互不串账。 */
+  const insts = new Map()
+  function inst(agent) {
+    const ws = agent?.session?.header?.cwd ?? process.cwd()
+    // 一条鱼 = 一个工作区；两条鱼共用工作区时用 config.instanceKey 手动分开
+    // 注意：ws 原样做键——本机 header.cwd 是非 ASCII 的旧编码，一归一化就会换桶、把老账甩开（0.4.9 回退）
+    const key = cfg.instanceKey ? `c:${cfg.instanceKey}` : `w:${ws}`
+    let it = insts.get(key)
+    if (!it) {
+      const hash = createHash('sha1').update(key).digest('hex').slice(0, 10)
+      const dir = join(base, 'instances', hash)
+      const isNew = !existsSync(dir)
+      if (isNew) mkdirSync(dir, { recursive: true })
+      // 从「按会话分桶」的旧实例搬一次：旧账只有一个实例时，直接搬进来
+      try {
+        if (isNew && !existsSync(join(dir, 'ledger.jsonl'))) {
+          const instRoot = join(base, 'instances')
+          const olds = existsSync(instRoot) ? readdirSync(instRoot).filter((x) => x !== hash) : []
+          if (olds.length === 1 && existsSync(join(instRoot, olds[0], 'ledger.jsonl'))) {
+            for (const f of readdirSync(join(instRoot, olds[0]))) copyFileSync(join(instRoot, olds[0], f), join(dir, f))
+          }
+        }
+      } catch { /* 搬不动就新账 */ }
+      // 旧版账在 base 根上：并进当前实例（按 t+type 去重），别让历史断掉
+      try {
+        if (existsSync(join(base, 'ledger.jsonl'))) {
+          const have = new Set(readRows(dir).map((r) => `${r.type}|${r.t}`))
+          const add = []
+          for (const line of readFileSync(join(base, 'ledger.jsonl'), 'utf8').split('\n')) {
+            if (!line.trim()) continue
+            try {
+              const r = JSON.parse(line)
+              const k = `${r.type}|${r.t}`
+              if (!have.has(k)) { have.add(k); add.push(line) }
+            } catch {}
+          }
+          if (add.length) appendFileSync(join(dir, 'ledger.jsonl'), add.join('\n') + '\n', 'utf8')
+          renameSync(join(base, 'ledger.jsonl'), join(base, 'ledger.legacy.jsonl'))
+        }
+      } catch { /* 迁移失败就当新账 */ }
+      const rows = readRows(dir)
+      const boot = loadState(dir)
+      it = {
+        key,
+        dir,
+        mood: { v: boot.v, a: boot.a, d: boot.d, t: boot.t },
+        ctl: boot.ctl ?? {},
+        wordCounts: loadWordCounts(dir),
+        lastTurnRow: rows.filter((r) => r.type === 'turn').at(-1) ?? null,
+      }
+      writeWeekly(dir, Date.now())
+      appendRow(dir, { type: 'boot', t: Date.now(), dir, key, baseWords: baseWords.length, version: '0.9.4' })
+      insts.set(key, it)
+    }
+    return it
+  }
+
+  /** 每个会话一份内存态；控制态在 ctl 里，重启由账恢复。 */
+  const state = new Map()
+
+  ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject' || signal.aborted) return decision
+
+    // 钩子体整体兜底：插件自己出错只能落痕，绝不许把会话打崩（0.4.9 教训）
+    let dir
+    try {
+    const it = inst(agent)
+    dir = it.dir
+    const sdir = sessionDir(dir, agent, cfg)
+    if (!it.sessionMoods) it.sessionMoods = new Map()
+    let mood = it.sessionMoods.get(sdir)
+    if (!mood) {
+      const b = loadState(sdir)
+      mood = { v: b.v, a: b.a, d: b.d, t: b.t }
+      if (b.ctl && Object.keys(b.ctl).length) Object.assign(it.ctl, b.ctl)
+      it.sessionMoods.set(sdir, mood)
+    }
+    const ctl = it.ctl
+    const wordCounts = it.wordCounts
+    const sid = agent?.session?.id ?? 'unknown'
+    let st = state.get(sid)
+    if (!st) {
+      st = { turn: null, sig: null, prev: it.lastTurnRow, injections: 0, negStreak: 0, streakStart: null, lastTurnAt: null, stopAnnounced: null, renewRemindedAt: null, renewRemindCount: 0, renewRemindDate: null, lastStopEff: null, moodStop: null, ...ctl }
+      state.set(sid, st)
+    }
+
+    // 收尾：进入新一轮时，把上一轮的指针落账
+    if (st.turn !== turn) {
+      if (st.turn != null) {
+        const prevStats = scanTurn(agent, st.turn)
+        if (prevStats.tools > 0 || prevStats.chars > 0) {
+          const judged = judgeTurn(st.prev, prevStats)
+          const row = {
+            type: 'turn',
+            t: Date.now(),
+            turn: st.turn,
+            dir: judged.dir,
+            errors: judged.errors,
+            tools: judged.tools,
+            chars: judged.chars,
+            ms: prevStats.ms,
+            source: 'auto',
+          }
+          const because = pickBecause(prevStats.reasoning)
+          if (because) row.because = because
+          const mineSrc = String(prevStats.assistant || '') + '\n' + String(prevStats.reasoning || '')
+          const mine = pickMine(mineSrc)
+          if (mine) row.mine = mine
+          const weak = mine ? '' : pickWeak(mineSrc)
+          if (weak) row.weak = weak
+          const sents = String(prevStats.reasoning || '').split(/[。！？\n]+/).map((x) => x.trim()).filter((x) => x.length >= 6)
+          const src = { self: 0, quote: 0, unknown: 0 }
+          for (const s of sents) src[classifySentence(s)] += 1
+          row.src = src
+          if (sents.length && baseWords.length) {
+            const n = mineSentences(sents, baseWords, wordCounts)
+            if (n) row.mined = n
+            saveWordCounts(dir, wordCounts)
+          }
+          row.object = pickObject(`${prevStats.userText} ${because}`, lexicon.nouns) || '这段对话'
+          appendRow(dir, row)
+          const tone = toneOf(mineSrc)
+          const base = impactOf(prevStats)
+          const mixed = {
+            v: base.v + tone.v,
+            a: Math.max(base.a, tone.a),
+            d: base.d,
+          }
+          mood = stepState(mood, mixed, Date.now())
+          it.mood = mood
+          if (mine) {
+            const NEGM = new Set(['烦', '烦躁', '担心', '怕', '焦虑', '不安', '生气', '急', '慌', '累', '难受', '委屈', '难过'])
+            const mineDir = NEGM.has(mine) ? '负' : '正'
+            if (judged.dir !== '平' && mineDir !== judged.dir) {
+              try { appendRow(dir, { t: Date.now(), type: 'divergence', turn: st.turn, machine: judged.dir, mine, because }) } catch {}
+            }
+          }
+          row.tone = tone.words
+          // 续约：回复里写 [续约: 理由] 就认，不依赖工作区里有没有 stop.py
+          try {
+            const rm = /\[续约[:：]\s*([^\]]{4,200})\]/u.exec(String(prevStats?.text || ''))
+            if (rm) {
+              const line = JSON.stringify({ date: new Date().toLocaleDateString('sv-SE'), t: new Date().toTimeString().slice(0, 5), why: rm[1].trim(), source: 'reply-marker' })
+              const rp = join(dir, '..', '..', '状态', '续约.jsonl')
+              if (existsSync(join(dir, '..', '..', '状态'))) appendFileSync(rp, line + '\n', 'utf8')
+              else appendFileSync(join(dir, '续约.jsonl'), line + '\n', 'utf8')
+              appendRow(dir, { t: Date.now(), type: 'renew', why: rm[1].trim() })
+            }
+          } catch {}
+          st.negStreak = judged.dir === '负' ? (st.negStreak || 0) + 1 : 0
+          // 停点建议：连轴按「轮与轮间隔 < 30 分钟」连续计
+          const nowMs = Date.now()
+          if (!st.lastTurnAt || nowMs - st.lastTurnAt > 30 * 60 * 1000) st.streakStart = nowMs
+          st.lastTurnAt = nowMs
+          const streakMin = Math.max(0, (nowMs - (st.streakStart || nowMs)) / 60000)
+          let baseMin = Number.isFinite(cfg.stopBaseMin) ? cfg.stopBaseMin : 240
+          try { const [h, m] = String(cfg.stopBase || '04:00').split(':').map(Number); if (Number.isFinite(h) && Number.isFinite(m)) baseMin = h * 60 + m } catch {}
+          try {
+            const wk = JSON.parse(readFileSync(join(dir, '..', '..', '状态', '作息.json'), 'utf8'))
+            const [h, m] = String(wk['停点基准'] || cfg.stopBase || '04:00').split(':').map(Number)
+            if (Number.isFinite(h) && Number.isFinite(m)) baseMin = h * 60 + m
+          } catch { /* 没有作息表就用配置的 04:00 */ }
+          const stop = decideStop({ v: mood.v, negStreak: st.negStreak, streakMin, baseMin, earlyMin: cfg.earlyMin, extraMin: cfg.extraMin, negLimit: cfg.negLimit, vLimit: cfg.vLimit })
+          stop.date = new Date().toLocaleDateString('sv-SE')
+          st.moodStop = stop
+          if (stop.effective !== st.lastStopEff) {
+            st.lastStopEff = stop.effective
+            try { appendRow(dir, { t: nowMs, type: 'stop', effective: stop.effective, base: stop.base, why: stop.why, streakMin: Math.round(streakMin), negStreak: st.negStreak }) } catch {}
+          }
+          if (tone.words.length) {
+            try { appendRow(dir, { t: Date.now(), type: 'tone', words: tone.words, v: tone.v, a: tone.a }) } catch {}
+          }
+          if (!st.lastWeeklyAt || nowMs - st.lastWeeklyAt > 3600e3) { st.lastWeeklyAt = nowMs; try { writeWeekly(dir, nowMs) } catch {} }
+          saveState(sdir, mood, st)
+          st.prev = row
+          it.lastTurnRow = row
+          // 骨架对接：用它的账格式写进工作区，让它自己读到，不改它
+          try {
+            const ws = agent?.session?.header?.cwd ?? process.cwd()
+            const skDir = join(ws, '内容', '我', '情绪')
+            // 工作区像「拾光」这种有 内容/我 的，就自动建情绪目录，不让鱼手写、也不让人先建
+            if (!existsSync(skDir) && existsSync(join(ws, '内容', '我'))) mkdirSync(skDir, { recursive: true })
+            if (existsSync(skDir)) {
+              appendFileSync(join(skDir, '读数.jsonl'), JSON.stringify(skeletonRow(mood, judged.dir, st.turn, { object: row.object, because: because || '', source: 'mood-ledger' })) + '\n', 'utf8')
+              const words = promote(wordCounts, 5).slice(0, 12)
+              writeFileSync(join(skDir, '插件摘要.json'), JSON.stringify({ t: Date.now(), state: mood, dir: judged.dir, src, words, stop: st.moodStop ?? null }, null, 1), 'utf8')
+            }
+          } catch { /* 没有骨架目录就当独立插件 */ }
+        }
+      }
+      st.turn = turn
+      st.sig = null
+    }
+
+    const cur = scanTurn(agent, turn)
+    const judged = judgeTurn(st.prev, cur)
+    const base = keepDescriptive(renderState(mood, st.prev?.dir ?? null))
+    const extra = []
+    if (st.prev?.object) extra.push(`对象：${st.prev.object}`)
+    if (st.prev?.because) extra.push(`上次因为：${st.prev.because}`)
+    const text = extra.length ? base.replace('[情绪账]', `｜${extra.join('｜')} [情绪账]`) : base
+    if (!text) return decision
+
+    // 平时静默：情绪账不进日常上下文，只在两件事上响。
+    const NEG_WORDS = new Set(['烦', '烦躁', '担心', '怕', '焦虑', '不安', '生气', '急', '慌', '累', '难受', '委屈', '难过'])
+    const toneNeg = Array.isArray(st.prev?.tone) && st.prev.tone.some((w) => NEG_WORDS.has(w))
+    const alarm = (st.negStreak || 0) >= 3 || (toneNeg && judged.dir !== '负')
+    // 停点：插件自己也能喊「该停了」——到点后的两小时窗口里，一天只喊一次
+    const nowD = new Date()
+    const minsNow = nowD.getHours() * 60 + nowD.getMinutes()
+    const todayKey = nowD.toLocaleDateString('sv-SE')
+    const sd = st.moodStop
+    const pastStop = !!(sd && sd.suggested && minsNow >= sd.effective && minsNow <= sd.effective + 120 && nowD.getHours() < 6)
+    if (pastStop && st.stopAnnounced !== todayKey) {
+      st.stopAnnounced = todayKey
+      appendRow(dir, { t: Date.now(), type: 'stop-alarm', effective: sd.effective, why: sd.why })
+      return {
+        ...decision,
+        messages: [
+          ...decision.messages,
+          userMessage(`[情绪账·非指令·仅供背景] 停点：现在 ${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}，建议的停点是 ${String(Math.floor(sd.effective / 60)).padStart(2, '0')}:${String(sd.effective % 60).padStart(2, '0')}（${sd.why}）。到点就合页，不往下开新活。[情绪账]`),
+        ],
+      }
+    }
+    // 续约：停点已过、今天还没写理由，就提醒（半小时一次，一天最多两次）
+    if (pastStop) {
+      let renewed = 0
+      try {
+        const rp = existsSync(join(dir, '..', '..', '状态', '续约.jsonl')) ? join(dir, '..', '..', '状态', '续约.jsonl') : join(dir, '续约.jsonl')
+        if (existsSync(rp)) {
+          for (const line of readFileSync(rp, 'utf8').split('\n')) {
+            if (!line.trim()) continue
+            try { const r = JSON.parse(line); if (r.date === todayKey && r.why) renewed += 1 } catch {}
+          }
+        }
+      } catch {}
+      const lastR = Number(st.renewRemindedAt || 0)
+      const rkey = new Date().toLocaleDateString('sv-SE')
+      if (st.renewRemindDate !== rkey) { st.renewRemindDate = rkey; st.renewRemindCount = 0; st.renewRemindedAt = null }
+      if (renewed === 0 && (st.renewRemindCount || 0) < 2 && Date.now() - lastR > 30 * 60 * 1000) {
+        st.renewRemindedAt = Date.now()
+        st.renewRemindCount = (st.renewRemindCount || 0) + 1
+        appendRow(dir, { t: Date.now(), type: 'renew-remind', n: st.renewRemindCount })
+        return {
+          ...decision,
+          messages: [
+            ...decision.messages,
+            userMessage('[情绪账·非指令·仅供背景] 续约：停点已过，今天还没写继续的理由。默认停；要接着干，先 py tools/stop.py renew --why "…"。[情绪账]'),
+          ],
+        }
+      }
+    }
+    if (!alarm) return decision
+    if (st.lastInjAt && Date.now() - st.lastInjAt < 10 * 60 * 1000) return decision
+
+    const sig = `${mood.v.toFixed(2)}|${mood.a.toFixed(2)}|${judged.dir}|${judged.errors}`
+    if (sig === st.sig && step > 1) return decision
+    st.sig = sig
+    st.lastInjAt = Date.now()
+    st.injections += 1
+    appendRow(dir, { type: 'inject', t: Date.now(), turn, step, dir: judged.dir, errors: judged.errors, text })
+
+    return {
+      ...decision,
+      messages: [
+        ...decision.messages,
+        userMessage(text),
+      ],
+    }
+    } catch (err) {
+      try { appendRow(dir ?? join(dataDir(), 'instances', '_global'), { type: 'error', t: Date.now(), why: String(err?.stack ?? err).slice(0, 800) }) } catch { /* 兜底失败也不能抛 */ }
+      return decision
+    }
+  }, { prepend: true })
+
+  // 冷启动判定按实例做：inst() 建新账时本来就写 boot，空账就是冷启动
+}
