@@ -399,7 +399,7 @@ function appendTrail(ctx, session, event) {
 }
 
 export function apply(ctx) {
-  try { installMood(ctx) } catch { /* 情绪账是可选部分 */ }
+  try { installMood(ctx) } catch (err) { console.warn('[dsh-shiguang-handover] 情绪账没装上（骨架照常）：', err?.message ?? err) }
   // 工具定义归一：老写法把 render 放在顶层，宿主要求 output { schema, render }。
   // 统一在这里搬进 output，避免每个工具各写一遍。
   const registerTool = (definition) => {

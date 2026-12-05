@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { randomUUID, createHash } from 'node:crypto'
-import { judgeTurn, impactOf, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop } from './logic.js'
+import { judgeTurn, impactOf, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive } from './logic.js'
 
 /** 不依赖 dsh-llm 的包解析：按 createUserMessage 的形状自己造，冻结后交回。 */
 function userMessage(text) {
@@ -23,8 +23,6 @@ function userMessage(text) {
   })
 }
 
-export const name = 'mood-ledger'
-export const inject = ['agents']
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -53,8 +51,18 @@ function readRows(dir) {
   return out
 }
 
+const LEDGER_MAX = 2 * 1024 * 1024
+
 function appendRow(dir, row) {
-  appendFileSync(join(dir, 'ledger.jsonl'), JSON.stringify(row) + '\n', 'utf8')
+  const file = join(dir, 'ledger.jsonl')
+  try {
+    if (existsSync(file) && statSync(file).size > LEDGER_MAX) {
+      const d = new Date()
+      const tag = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`
+      renameSync(file, join(dir, `ledger-${tag}.jsonl`))
+    }
+  } catch { /* 轮转失败就继续写，别丢行 */ }
+  appendFileSync(file, JSON.stringify(row) + '\n', 'utf8')
 }
 
 function contentLen(data) {
@@ -67,7 +75,7 @@ function contentLen(data) {
 
 /** 从后往前扫到本轮 turn/start，只数本轮。 */
 export function scanTurn(agent, turn) {
-  const stats = { errors: 0, tools: 0, chars: 0, ms: 0, reasoning: '', assistant: '', userText: '' }
+  const stats = { errors: 0, tools: 0, chars: 0, ms: 0, reasoning: '', assistant: '', userText: '', incomplete: false }
   let start = null
   const seq = agent?.session?.seq ?? 0
   for (let i = seq - 1; i >= 0; i -= 1) {
@@ -99,6 +107,7 @@ export function scanTurn(agent, turn) {
     }
   }
   if (start != null) stats.ms = Date.now() - start
+  else stats.incomplete = true
   return stats
 }
 
@@ -127,7 +136,7 @@ function loadState(dir) {
 function saveState(dir, mood, ctl = {}) {
   try {
     const keep = {}
-    for (const k of ['injections','negStreak','streakStart','lastTurnAt','stopAnnounced','renewRemindedAt','renewRemindCount','renewRemindDate','lastStopEff','moodStop','lastWeeklyAt']) {
+    for (const k of ['injections','negStreak','streakStart','lastTurnAt','lastInjAt','stopAnnounced','renewRemindedAt','renewRemindCount','renewRemindDate','lastStopEff','moodStop','lastWeeklyAt']) {
       if (ctl[k] !== undefined) keep[k] = ctl[k]
     }
     const tmp = join(dir, 'state.json.tmp')
@@ -178,11 +187,6 @@ function loadBaseWords() {
     const list = Array.isArray(d) ? d : (d.words ?? [])
     return list.map((x) => (typeof x === 'string' ? x : x?.w)).filter((w) => typeof w === 'string' && w.length >= 2)
   } catch { return [] }
-}
-
-/** 描述句原样保留（renderState 已经截断过，这里只做空格归一）。 */
-function keepDescriptive(text) {
-  return String(text ?? '').replace(/\s+/g, ' ').trim()
 }
 
 function loadWordCounts(dir) {
@@ -276,13 +280,14 @@ export function installMood(ctx) {
     const sdir = sessionDir(dir, agent, cfg)
     if (!it.sessionMoods) it.sessionMoods = new Map()
     let mood = it.sessionMoods.get(sdir)
+    let ctl = {}
     if (!mood) {
       const b = loadState(sdir)
       mood = { v: b.v, a: b.a, d: b.d, t: b.t }
-      if (b.ctl && Object.keys(b.ctl).length) Object.assign(it.ctl, b.ctl)
+      // 控制态跟会话走：只从本会话的 state.json 恢复，不继承别的对话的负轮/停点
+      ctl = b.ctl ?? {}
       it.sessionMoods.set(sdir, mood)
     }
-    const ctl = it.ctl
     const wordCounts = it.wordCounts
     const sid = agent?.session?.id ?? 'unknown'
     let st = state.get(sid)
@@ -345,12 +350,13 @@ export function installMood(ctx) {
           row.tone = tone.words
           // 续约：回复里写 [续约: 理由] 就认，不依赖工作区里有没有 stop.py
           try {
-            const rm = /\[续约[:：]\s*([^\]]{4,200})\]/u.exec(String(prevStats?.text || ''))
+            const rm = /\[续约[:：]\s*([^\]]{4,200})\]/u.exec(String(prevStats?.assistant || ''))
             if (rm) {
               const line = JSON.stringify({ date: new Date().toLocaleDateString('sv-SE'), t: new Date().toTimeString().slice(0, 5), why: rm[1].trim(), source: 'reply-marker' })
-              const rp = join(dir, '..', '..', '状态', '续约.jsonl')
-              if (existsSync(join(dir, '..', '..', '状态'))) appendFileSync(rp, line + '\n', 'utf8')
-              else appendFileSync(join(dir, '续约.jsonl'), line + '\n', 'utf8')
+              // 续约写进工作区的状态目录（停点脚本读这里），不是插件自己的桶
+              const stDir = join(agent?.session?.header?.cwd ?? process.cwd(), '内容', '我', '状态')
+              const rp = existsSync(stDir) ? join(stDir, '续约.jsonl') : join(dir, '续约.jsonl')
+              try { appendFileSync(rp, line + '\n', 'utf8') } catch {}
               appendRow(dir, { t: Date.now(), type: 'renew', why: rm[1].trim() })
             }
           } catch {}
@@ -399,7 +405,10 @@ export function installMood(ctx) {
       st.sig = null
     }
 
+    const scanT0 = Date.now()
     const cur = scanTurn(agent, turn)
+    const scanMs = Date.now() - scanT0
+    try { appendRow(dir, { type: 'perf', t: Date.now(), scanMs, events: agent?.session?.seq ?? 0, incomplete: cur.incomplete === true }) } catch {}
     const judged = judgeTurn(st.prev, cur)
     const base = keepDescriptive(renderState(mood, st.prev?.dir ?? null))
     const extra = []

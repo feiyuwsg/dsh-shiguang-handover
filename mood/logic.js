@@ -159,6 +159,14 @@ export function pickWeak(text) {
   return hits.slice(0, 3).join('、')
 }
 
+const EMOTION_KEYS = Object.keys(EMOTION)
+/** 只认情绪词：模板里的「状态：X」、引号、英文占位一律不算。 */
+function isMoodWord(w) {
+  if (!w || w.length > 6) return false
+  if (/[Xx]|[「」『』（）()]/.test(w)) return false
+  return EMOTION_KEYS.some((k) => w.includes(k))
+}
+
 /** 我从推理里自己认的那句：「状态：担心｜因为：…」；没有就是没认。 */
 export function pickMine(text) {
   if (!text || typeof text !== 'string') return ''
@@ -166,7 +174,7 @@ export function pickMine(text) {
   let m = text.match(/状态[：:]\s*([^\n｜|，。]{1,8})/)
   if (m) {
     const w = m[1].replace(/[，。；、\s]/g, '')
-    if (w && w.length <= 8) return w
+    if (isMoodWord(w)) return w
   }
   // 2) 我回复里的〔记录 …〕行，取「状态」或第一个情绪词
   m = text.match(/〔记录\s*([^〕]{1,60})〕/)
@@ -175,14 +183,14 @@ export function pickMine(text) {
     const t = body.match(/状态[：:]?\s*([^\s，。｜|]{1,8})/)
     if (t) {
       const w = t[1].replace(/[，。；、\s]/g, '')
-      if (w && w.length <= 8) return w
+      if (isMoodWord(w)) return w
     }
     const e = body.match(/(烦|担心|怕|累|暖|松|得意|舍不得|不安|难受|委屈|慌|急|郁闷|踏实)/)
     if (e) return e[1]
   }
   // 3) 推理/正文里带「我」的自述句，抓一个情绪词
   m = text.match(/我(?:有点|有些|忽然|真的|确实|其实)?(烦|担心|怕|累|暖|松|得意|舍不得|不安|难受|委屈|慌|急)/)
-  if (m) return m[1]
+  if (m && isMoodWord(m[1])) return m[1]
   return ''
 }
 
@@ -258,16 +266,51 @@ export function classifySentence(s) {
   return zhSelf || enSelf ? 'self' : 'unknown'
 }
 
-/** 只在「自述」句里数基础词；同一句同词只算一次。 */
+/** 只在「自述」句里数基础词；同一句同词只算一次。
+ *  性能：按词首字建索引（len 2..6），单句扫描一次，不做 句数×词数 双循环。 */
+const WORD_INDEX = new WeakMap()
+
+function wordIndex(baseWords) {
+  const hit = WORD_INDEX.get(baseWords)
+  if (hit) return hit
+  const byFirst = new Map()
+  let maxLen = 0
+  for (const w of baseWords) {
+    if (typeof w !== 'string' || w.length < 2) continue
+    const c = w[0]
+    if (!byFirst.has(c)) byFirst.set(c, new Map())
+    const byLen = byFirst.get(c)
+    if (!byLen.has(w.length)) byLen.set(w.length, new Set())
+    byLen.get(w.length).add(w)
+    if (w.length > maxLen) maxLen = w.length
+  }
+  const idx = { byFirst, maxLen }
+  WORD_INDEX.set(baseWords, idx)
+  return idx
+}
+
 export function mineSentences(sentences, baseWords, counts) {
   if (!Array.isArray(sentences) || !Array.isArray(baseWords)) return 0
+  const { byFirst, maxLen } = wordIndex(baseWords)
+  if (!byFirst.size) return 0
   let n = 0
   for (const s of sentences) {
-    if (classifySentence(s) !== 'self') continue
-    for (const w of baseWords) {
-      if (!w || w.length < 2 || !s.includes(w)) continue
-      counts[w] = (counts[w] || 0) + 1
-      n++
+    if (typeof s !== 'string' || classifySentence(s) !== 'self') continue
+    const seen = new Set()
+    for (let i = 0; i < s.length; i += 1) {
+      const byLen = byFirst.get(s[i])
+      if (!byLen) continue
+      const cap = Math.min(maxLen, s.length - i)
+      for (let len = 2; len <= cap; len += 1) {
+        const set = byLen.get(len)
+        if (!set) continue
+        const w = s.substr(i, len)
+        if (set.has(w) && !seen.has(w)) {
+          seen.add(w)
+          counts[w] = (counts[w] || 0) + 1
+          n += 1
+        }
+      }
     }
   }
   return n
