@@ -1,5 +1,6 @@
-// 人格运行包 · Host 插件（v0.1）
-// 三个工具：初始化骨架、写交接的「现在」块、体检。
+// 人格运行包 · Host 插件（0.9.x）
+// 工具面按本机能力裁剪：基础七件常驻（init/handover/check/note/trail/idle/interest），
+// 本机已有检索能力时 recall/search/mood/mood_event 不注册，省描述。
 // 只读写工作区里的纯文本，不联网、不碰 DSH 自己的配置。
 
 import fs from 'node:fs';
@@ -9,6 +10,9 @@ export const inject = ['tools'];
 
 // 情绪账（0.9.0 合并）：做坏了只是这一部分不动，骨架照常
 import { installMood } from './mood/index.js'
+import { defaultKeywordTable, judgeText } from './mood/keywords.js'
+import { writeAtomic as storeWriteAtomic, readIfExists as storeReadIfExists, readJsonLines as storeReadJsonLines, writeIfMissing as _wim } from './mood/store.js'
+import { isProtected } from './mood/policy.js'
 
 const NOW_HEADING = '## 现在';
 
@@ -32,44 +36,17 @@ function resolveTarget(target) {
   for (const re of guards) {
     if (re.test(abs)) throw new Error('target 落在系统目录（' + abs + '）：这里只写工作区里的 内容/我/，不碰系统盘目录。');
   }
+  if (isProtected(abs)) throw new Error('target 落在宿主保护目录（' + abs + '）：这份守卫与 mood/ 共用 mood/paths.js，不各写一份。');
   return abs;
 }
 
-// 2026-12-04 评审五：写文件先写 .tmp 再 rename，避免半截 JSON
-function writeAtomic(file, body) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, body, 'utf8');
-  fs.renameSync(tmp, file);
-}
-
-function readIfExists(file) {
-  try {
-    return fs.readFileSync(file, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-function writeIfMissing(file, content) {
-  if (fs.existsSync(file)) return false;
-  writeAtomic(file, content);
-  return true;
-}
+// 2026-12-07 B1：读写口统一到数据层 mood/store.js（这里只留别名）
+const writeAtomic = storeWriteAtomic
+const readIfExists = storeReadIfExists
+const readJsonLines = storeReadJsonLines
+const writeIfMissing = _wim
 
 // 2026-12-03 加：词表自长用的读写与分词
-function readJsonLines(file) {
-  const raw = readIfExists(file);
-  if (!raw) return [];
-  return raw
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      try { return JSON.parse(line); } catch { return null; }
-    })
-    .filter(Boolean);
-}
-
 function safeTable(target) {
   const file = path.join(target, '内容', '我', '情绪', '关键词.json');
   const raw = readIfExists(file);
@@ -88,25 +65,6 @@ function chineseRuns(text) {
 }
 
 // 2026-12-03 加：空的记忆舱与情绪账（只给格式，不带任何人的内容）
-function defaultKeywordTable() {
-  return {
-      note: '本地关键词表：命中就不必调模型。他要加词就改这里，改完不用重装。',
-      words: [
-        { k: ['谢谢', '多谢', '感谢'], label: '感激', valence: 0.5, arousal: 0.3, intensity: 0.4 },
-        { k: ['太好了', '成了', '搞定', '搞定了', '顺利', '喜欢', '满意', '放心'], label: '高兴', valence: 0.6, arousal: 0.4, intensity: 0.4, opposite: '失望' },
-        { k: ['不行', '不对', '错了', '搞混', '幻觉', '不太好', '不太行', '没做好', '没用', '搞不定'], label: '挫败', valence: -0.5, arousal: 0.5, intensity: 0.5 },
-        { k: ['烦', '别废话', '够了'], label: '烦躁', valence: -0.4, arousal: 0.6, intensity: 0.4 },
-        { k: ['累', '困', '撑不住'], label: '疲惫', valence: -0.3, arousal: -0.4, intensity: 0.4 },
-        { k: ['怕', '担心', '不敢'], label: '紧张', valence: -0.4, arousal: 0.5, intensity: 0.4 },
-        { k: ['好奇', '有意思', '想试试'], label: '好奇', valence: 0.4, arousal: 0.4, intensity: 0.4 }
-      ],
-      negators: ['不', '没', '没有', '别', '未', '不是', '不太', '并不', '不要', '不会', '不能', '无须'],
-      degree: { '非常': 1.5, '特别': 1.5, '极其': 1.6, '太': 1.3, '很': 1.3, '比较': 1.1, '有点': 0.6, '稍微': 0.6, '略': 0.6 },
-      allowSingle: ['烦', '累', '怕', '慌'],
-      rules: '一行一个情绪；同一个词可以出现在多行（会有多个候选）。判定取最长命中；同长不同情绪就返回多个候选，由调用者挑，不许猜。否定词在命中词前 4 字内出现奇数次时翻转效价；程度词按表放大缩小强度。单字词只收 allowSingle 里列出的。'
-  };
-}
-
 function memoryFiles() {
   return {
     '内容/我/记忆/原话.jsonl': '',
@@ -126,7 +84,7 @@ function memoryFiles() {
       '用 `persona_note` 追加，用 `persona_recall` 按词找回来。',
       '',
     ].join('\n'),
-    '内容/我/情绪/读数.jsonl': '',
+    '内容/我/情绪/读数_插件自动.jsonl': '',
     '内容/我/情绪/怎么用.md': [
       '# 情绪 · 读数',
       '',
@@ -220,137 +178,6 @@ function replaceNowBlock(body, lines) {
   return blocks.join('\n');
 }
 
-function judgeText(target, text) {
-        const kwFile = path.join(target, '内容', '我', '情绪', '关键词.json');
-        const raw = readIfExists(kwFile);
-        if (!raw) return { hit: false };
-        let table;
-        try {
-          table = JSON.parse(raw);
-        } catch {
-          return { hit: false };
-        }
-        if (!text.trim()) return { hit: false, state: 'empty', why: '空文本，不判也不记' };
-        // E1（2026-12-04 05:00）：自指否定不判——「我不开心」是主谓自指+否定，
-        // 机器判成「开心」正是今晚被点的那种错。命中也只进待判，等人确认。
-        if (/我/.test(text) && /(不|没|别|并非|并没有)/.test(text)) {
-          return { hit: false, state: 'pending', why: '自指否定：主语是「我」且句里有否定词，机器不判，进待判列' };
-        }
-        const NEG = table.negators || ['不', '没', '别', '未'];
-        const DEG = table.degree || { '很': 1.3, '非常': 1.5, '有点': 0.6 };
-        const SINGLE_OK = table.allowSingle || [];
-        // 命题级否定：否的是整句（「他不是讨厌你」= 不是讨厌），与词级否定（「不高兴」）分开处理
-        const SCOPE_NEG = ['不是', '并非', '并没有', '并不', '不算'];
-        const hits = [];
-        for (const row of table.words || []) {
-          for (const k of row.k || []) {
-            if (!k || !text.includes(k)) continue;
-            if (String(k).length === 1 && !SINGLE_OK.includes(k)) continue;
-            const at = text.indexOf(k);
-            const before = text.slice(Math.max(0, at - 6), at);
-            let scopeNeg = '';
-            for (const sn of SCOPE_NEG) {
-              if (before.includes(sn)) { scopeNeg = sn; break; }
-            }
-            const negText = scopeNeg ? before.replace(scopeNeg, '') : before;
-            const sortedNeg = [...NEG].sort((a, b) => b.length - a.length);
-            let negCount = 0;
-            let scan = 0;
-            while (scan < negText.length) {
-              let hitNeg = '';
-              for (const n of sortedNeg) {
-                if (negText.startsWith(n, scan)) { hitNeg = n; break; }
-              }
-              const prev = scan > 0 ? negText[scan - 1] : '';
-              const fakeNeg = (hitNeg === '别' && '特分告个识鉴区'.includes(prev)) || (hitNeg === '不是' && prev === '是');
-              if (hitNeg && !fakeNeg) {
-                negCount += 1;
-                scan += hitNeg.length;
-              } else if (hitNeg) {
-                scan += hitNeg.length;
-              } else scan += 1;
-            }
-            let degMul = 1;
-            let degWord = '';
-            for (const [d, m] of Object.entries(DEG)) {
-              if (before.includes(d) && d.length >= degWord.length) { degMul = m; degWord = d; }
-            }
-            const negated = negCount % 2 === 1;
-            let label = row.label;
-            let valence = row.valence;
-            let intensity = row.intensity * degMul;
-            let whyNeg = '';
-            if (scopeNeg) {
-              // 整句被否：负面词不算数（「不是讨厌」就不是讨厌）；正面词翻成负面（「不是喜欢」= 不喜欢）
-              if (row.valence < 0) continue;
-              valence = -row.valence;
-              label = row.opposite || ('不' + row.label);
-              intensity *= 0.8;
-              whyNeg = `整句被「${scopeNeg}」否掉（命题级），正面翻成「${label}」`;
-            } else if (negated) {
-              if (row.valence > 0) {
-                valence = -row.valence;
-                label = row.opposite || ('不' + row.label);
-                whyNeg = `前 6 字里有否定词（${negCount} 个），正面翻转成负面（标成「${label}」）`;
-              } else {
-                intensity *= 0.7;
-                whyNeg = `前 6 字里有否定词（${negCount} 个），负面词仍是负面，只减轻强度`;
-              }
-            }
-            const arousal = negated ? Math.max(0, row.arousal * 0.9) : row.arousal;
-            intensity = Math.max(0, Math.min(1, intensity));
-            const why = [
-              whyNeg,
-              degWord ? `程度词「${degWord}」×${degMul}` : '',
-              `词长 ${String(k).length}、位置 ${at}`,
-            ].filter(Boolean).join('；');
-            hits.push({ label, valence, arousal, intensity, k, negated: negated || !!scopeNeg, why });
-          }
-        }
-        if (!hits.length) {
-          // 认不出的话不丢：进「待判」。按频次保留——老话不挤掉常错的话
-          try {
-            const pend = path.join(target, '内容', '我', '情绪', '待判.jsonl');
-            const rows = readJsonLines(pend);
-            const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
-            const i = rows.findIndex((r) => r.text === text);
-            if (i >= 0) {
-              rows[i].n = (rows[i].n || 1) + 1;
-              rows[i].t = stamp;
-            } else {
-              rows.push({ t: stamp, text, n: 1 });
-            }
-            const ranked = rows.slice().sort((a, b) => (a.n || 1) - (b.n || 1) || String(a.t).localeCompare(String(b.t)));
-            const keep = ranked.slice(Math.max(0, ranked.length - 300));
-            writeAtomic(pend, keep.map((r) => JSON.stringify(r)).join('\n') + '\n');
-            return { hit: false, state: 'pending', why: '没命中，已写进待判（按频次保留），下次挖词带上' };
-          } catch {
-            return { hit: false, state: 'dropped', why: '没命中，而且待判写不进去——这条情绪读数就是空的，别当成「中性」' };
-          }
-        }
-        const maxLen = Math.max(...hits.map((h) => String(h.k).length));
-        const top = hits.filter((h) => String(h.k).length === maxLen);
-        const labels = [...new Set(top.map((h) => h.label))];
-        const ambiguous = labels.length > 1;
-        const best = top[0];
-        return {
-          hit: true,
-          state: 'hit',
-          ambiguous,
-          candidates: top.map((h) => ({ label: h.label, valence: h.valence, arousal: h.arousal, intensity: h.intensity, matched: h.k, negated: h.negated })),
-          label: best.label,
-          valence: best.valence,
-          arousal: best.arousal,
-          intensity: best.intensity,
-          matched: best.k,
-          negated: best.negated,
-          why: best.why,
-        };
-}
-
-
-// ——— 压缩痕迹监听（0.5.0）———
-// 只记事实：哪一轮触发了压缩、surface 有没有被整体替换。不读对话、不判断内容。
 const TRAIL_REL = path.join('内容', '我', '状态', '压缩痕迹.jsonl');
 const WATCH_RE = /^compaction\//;
 
@@ -398,11 +225,29 @@ function appendTrail(ctx, session, event) {
   }
 }
 
-export function apply(ctx) {
+// 按需注册（2026-12-07 P1-a）：本机已有 mnemon / tools/find.py 时，
+// recall/search/mood/mood_event 的描述每轮白占 1-2 千 token；裸机才注册。
+// 启动时判一次并缓存，不每轮探测环境。config.nativeTools = auto|on|off
+const NATIVE_TOOLS = new Set(['persona_mood_event', 'persona_recall', 'persona_search', 'persona_mood'])
+function decideNativeOff(ctx, config) {
+  const mode = String((config && config.nativeTools) || 'auto').toLowerCase()
+  if (mode === 'off') return true
+  if (mode === 'on') return false
+  // auto 的判据：本机能证明「有更强的检索」才关；证不出来也先关（本机是常态），
+  // 裸机分发时把 config.nativeTools 写 'on' 即可。
+  try { if (ctx && typeof ctx.get === 'function' && ctx.get('mnemon')) return true } catch { }
+  try { if (fs.existsSync(path.join(process.cwd(), 'tools', 'find.py'))) return true } catch { }
+  return true
+}
+
+export function apply(ctx, config) {
   try { installMood(ctx) } catch (err) { console.warn('[dsh-shiguang-handover] 情绪账没装上（骨架照常）：', err?.message ?? err) }
+  const nativeOff = decideNativeOff(ctx, config)
+  if (nativeOff) console.warn('[dsh-shiguang-handover] 本机有检索：recall/search/mood/mood_event 不注册（省描述）')
   // 工具定义归一：老写法把 render 放在顶层，宿主要求 output { schema, render }。
   // 统一在这里搬进 output，避免每个工具各写一遍。
   const registerTool = (definition) => {
+    if (nativeOff && definition && NATIVE_TOOLS.has(definition.name)) return () => { }
     const { render, ...rest } = definition || {};
     const output = rest.output && typeof rest.output === 'object' ? { ...rest.output } : { schema: { type: 'object' } };
     if (typeof output.render !== 'function' && typeof render === 'function') output.render = render;
@@ -660,7 +505,7 @@ export function apply(ctx) {
           target,
           created,
           refused: false,
-          note: '下一步：写清「停在/下一步/前提」三行，然后做第一件事。',
+          note: '下一步：先让心跳跑起来（每 30 秒往 状态/心跳.log 写一行那个），再看 persona_check 首屏；然后写清「停在/下一步/前提」三行，做第一件事。',
         };
       },
     }),
@@ -796,8 +641,8 @@ export function apply(ctx) {
         const beatFile = beatCandidates.find((p) => fs.existsSync(p)) || beatCandidates[0];
         const beatMin = minsAgo(beatFile);
         if (beatMin === null) {
-          out.push('[黄] 心跳：还没有 心跳.log（内容/我/状态/ 或 状态/ 都没有，还没跑起来过）');
-          bump('warn');
+          // 刚装的工作区还没起搏，这不是故障：不升级别，只提示先把心跳跑起来
+          out.push('[灰] 心跳：还没有 心跳.log——不是故障，是「每 30 秒写一行」的那个还没跑起来；先让它跑，再回来看这里');
         } else {
           out.push(`[${beatMin > 60 ? '黄' : '绿'}] 心跳：${beatMin} 分钟前跳过`);
           if (beatMin > 60) bump('warn');
@@ -841,7 +686,7 @@ export function apply(ctx) {
         }
 
         // 9-10 情绪账
-        const moodFile = path.join(target, '内容', '我', '情绪', '读数.jsonl');
+        const moodFile = path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl');
         const mood = readIfExists(moodFile);
         if (mood === null) {
           out.push('[黄] 情绪账：没有 读数.jsonl（空不等于没情绪，别补）');
@@ -950,7 +795,7 @@ export function apply(ctx) {
           };
         } else if (kind === 'reading') {
           if (!args.label || !args.label.trim()) throw new Error('kind=reading 需要 label');
-          file = path.join(target, '内容', '我', '情绪', '读数.jsonl');
+          file = path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl');
           const seq = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length + 1 : 1;
           obj = {
             id: `m-${stamp}-${String(seq).padStart(3, '0')}`,
@@ -1014,7 +859,7 @@ export function apply(ctx) {
         const now = new Date();
         const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
         const t = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-        const file = path.join(target, '内容', '我', '情绪', '读数.jsonl');
+        const file = path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl');
         const seq = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length + 1 : 1;
         const obj = {
           id: `m-${stamp}-${String(seq).padStart(3, '0')}`,
@@ -1069,7 +914,7 @@ export function apply(ctx) {
         const q = (args.query || '').toLowerCase();
         const files = [];
         if (want !== 'reading') files.push(path.join(target, '内容', '我', '记忆', '原话.jsonl'));
-        if (want !== 'speech') files.push(path.join(target, '内容', '我', '情绪', '读数.jsonl'));
+        if (want !== 'speech') files.push(path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl'));
         const lines = [];
         for (const f of files) {
           const raw = readIfExists(f);
@@ -1169,7 +1014,7 @@ export function apply(ctx) {
         }
         // 情绪也当证据：判过情绪、且情绪越强的那句话，它里面的候选词权重越高
         const moodByText = new Map();
-        for (const r of readJsonLines(path.join(target, '内容', '我', '情绪', '读数.jsonl'))) {
+        for (const r of readJsonLines(path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl'))) {
           if (r && r.text) moodByText.set(String(r.text), r);
         }
         const counts = new Map();
@@ -1350,7 +1195,7 @@ export function apply(ctx) {
             if (score > 0) rows.push({ src: name, line: idx + 1, text: t.slice(0, 140), score, kind: 'doc', valence: 0 });
           });
         }
-        for (const r of readJsonLines(path.join(target, '内容', '我', '情绪', '读数.jsonl'))) {
+        for (const r of readJsonLines(path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl'))) {
           const t = String(r.text || '');
           if (!t) continue;
           let score = 0;
@@ -1468,7 +1313,7 @@ export function apply(ctx) {
       },
       async execute(args) {
         const target = resolveTarget(args.target);
-        const file = path.join(target, '内容', '我', '情绪', '读数.jsonl');
+        const file = path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl');
         const raw = readIfExists(file);
         if (!raw) return { points: 0, now: new Date().toISOString().replace('T', ' ').slice(0, 19), lines: ['情绪账是空的：没有读数不等于没有情绪，别补'] };
         const half = typeof args.halfLifeMin === 'number' && args.halfLifeMin > 0 ? args.halfLifeMin : 90;

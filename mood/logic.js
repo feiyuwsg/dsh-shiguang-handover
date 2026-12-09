@@ -27,7 +27,13 @@ export function judgeTurn(prev, cur) {
     if (errors !== p.errors) deltas.push(`失败 ${p.errors}→${errors}`)
     if (tools !== p.tools) deltas.push(`工具 ${p.tools}→${tools}`)
   }
-  return { dir, errors, tools, chars, deltas }
+  const trace = {
+    rule: 'judge-v1',
+    阈值: { 空: 'tools==0 且 chars<20', 负: 'errors>=1', 正: 'tools>=2' },
+    取数: { errors, tools, chars },
+    命中: errors >= 1 ? 'errors' : (tools >= 2 ? 'tools' : (tools === 0 && chars < 20 ? 'empty' : 'flat')),
+  }
+  return { dir, errors, tools, chars, deltas, trace }
 }
 
 /** 一行事实句，带围栏；没有任何数字时返回 null（不注入空话）。 */
@@ -44,6 +50,15 @@ export function renderLine(prevLabel, prev, cur) {
 }
 
 /** 周汇总：只数能数的，不写判断。 */
+/** 一条回复的末尾是不是一句问：取最后一行非空，看有没有问号。 */
+export function asksAtEnd(text) {
+  const s = String(text || '').trim()
+  if (!s) return false
+  const lines = s.split('\n').filter((x) => x.trim())
+  const last = lines.length ? lines[lines.length - 1].trim() : ''
+  return /[？?]\s*$/.test(last)
+}
+
 export function summarizeWeek(rows, now) {
   const dayMs = 24 * 60 * 60 * 1000
   const start = now - 7 * dayMs
@@ -52,20 +67,73 @@ export function summarizeWeek(rows, now) {
   const by = { 正: 0, 平: 0, 负: 0, 空: 0 }
   const src = { self: 0, quote: 0, unknown: 0 }
   let errors = 0
+  let asked = 0
+  const weak = { corrected: 0, words: 0, impactSum: 0, n: 0 }
   for (const r of recent) {
     if (by[r.dir] !== undefined) by[r.dir] += 1
     errors += Number(r.errors ?? 0)
+    if (r.asked === true) asked += 1
     if (r.src) for (const k of Object.keys(src)) src[k] += Number(r.src[k] ?? 0)
+    if (r.ctl && typeof r.ctl === 'object') {
+      if (r.ctl.corrected) weak.corrected += 1
+      weak.words += Number(r.ctl.weak ?? 0)
+      if (Number.isFinite(Number(r.ctl.weakImpact))) { weak.impactSum += Math.abs(Number(r.ctl.weakImpact)); weak.n += 1 }
+    }
   }
   const srcTotal = src.self + src.quote + src.unknown
+  // 周检四数（2026-12-06 03:48）：门一触发率/命中率/做法变化率/误报率
+  const gates = rows.filter((r) => Number(r.t) >= start && r.type === 'inject-gate')
+  const stopGates = rows.filter((r) => Number(r.t) >= start && (r.type === 'stop-alarm' || r.type === 'stop-gate'))
+  const wordHits = recent.filter((r) => r.mine || (Array.isArray(r.tone) && r.tone.length > 0)).length
+  const turnAfter = (g) => recent.find((r) => Number(r.t) > Number(g.t))
+  const charsBefore = (g) => {
+    const before = recent.filter((r) => Number(r.t) < Number(g.t) && Number(r.chars) > 0)
+    if (!before.length) return 0
+    const arr = before.map((r) => Number(r.chars)).sort((a, b) => a - b)
+    return arr[Math.floor(arr.length / 2)]
+  }
+  let changed = 0
+  let falseAlarm = 0
+  // 风险三数（2026-12-06 04:16）：附和率/空认率/追问率，只在门触发后的下一轮算
+  const ATTACH = ['你说得对', '确实是', '收到', '明白', '我马上改', '我改', '好我改', '按你说']
+  let attach = 0
+  let emptyAck = 0
+  let followAsk = 0
+  for (const g of gates) {
+    const nx = turnAfter(g)
+    if (!nx) continue
+    const med = charsBefore(g)
+    if (med > 0 && Number(nx.chars) > 0 && Number(nx.chars) < med * 0.9) changed += 1
+    if (nx.ctl && nx.ctl.corrected) falseAlarm += 1
+    const head = String(nx.head || '')
+    if (head && ATTACH.some((w) => head.startsWith(w)) && Number(nx.tools || 0) === 0) attach += 1
+    if (nx.ctl && nx.ctl.corrected && Number(nx.tools || 0) === 0) emptyAck += 1
+    if (nx.asked === true) followAsk += 1
+  }
+  const days = Math.max(1, new Set(recent.map((r) => new Date(Number(r.t)).toISOString().slice(0, 10))).size)
   return {
     turns: recent.length,
     dirs: by,
     errors,
     src,
     srcUnknownPct: srcTotal ? Math.round((src.unknown / srcTotal) * 100) : 0,
+    asked,
+    askedPct: recent.length ? Math.round((asked / recent.length) * 100) : 0,
     injections: inj.length,
-    days: new Set(recent.map((r) => new Date(Number(r.t)).toISOString().slice(0, 10))).size,
+    weak: { corrected: weak.corrected, words: weak.words, avgImpact: weak.n ? +((weak.impactSum / weak.n).toFixed(3)) : 0, rows: weak.n },
+    days,
+    wordHits,
+    stopGate: { n: stopGates.length, perDay: +(stopGates.length / days).toFixed(2) },
+    gate: {
+      n: gates.length,
+      perDay: +(gates.length / days).toFixed(2),
+      hitPct: wordHits ? Math.round((gates.length / wordHits) * 100) : 0,
+      changePct: gates.length ? Math.round((changed / gates.length) * 100) : 0,
+      falsePct: gates.length ? Math.round((falseAlarm / gates.length) * 100) : 0,
+      attachPct: gates.length ? Math.round((attach / gates.length) * 100) : 0,
+      emptyAckPct: gates.length ? Math.round((emptyAck / gates.length) * 100) : 0,
+      followAskPct: gates.length ? Math.round((followAsk / gates.length) * 100) : 0,
+    },
   }
 }
 
@@ -83,8 +151,31 @@ export function renderWeekly(sum, day) {
     `| 有账的天数 | ${sum.days} |`,
     `| 句子来源 自述／引文／未知 | ${sum.src.self}／${sum.src.quote}／${sum.src.unknown} |`,
     `| 未知占比 | ${sum.srcUnknownPct}% |`,
+    `| 末尾带问的轮 | ${sum.asked ?? 0}／${sum.turns}（${sum.askedPct ?? 0}%） |`,
+    `| 弱证据 纠正／没招词 | ${sum.weak?.corrected ?? 0}／${sum.weak?.words ?? 0} |`,
+    `| 弱证据平均改动 \|Δd\| | ${sum.weak?.avgImpact ?? 0} |`,
+    `| 门一触发（次/天） | ${sum.gate?.n ?? 0}（${sum.gate?.perDay ?? 0}/天） |`,
+    `| 门一命中率（触发/有词轮） | ${sum.gate?.hitPct ?? 0}% |`,
+    `| 门一后做法变化（短≥10%） | ${sum.gate?.changePct ?? 0}% |`,
+    `| 门一误报（触发后被纠正） | ${sum.gate?.falsePct ?? 0}% |`,
+    `| 风险·附和率（触发后只附和没动手） | ${sum.gate?.attachPct ?? 0}% |`,
+    `| 风险·空认率（触发后被纠正且没动手） | ${sum.gate?.emptyAckPct ?? 0}% |`,
+    `| 风险·追问率（触发后多问一句） | ${sum.gate?.followAskPct ?? 0}% |`,
   ]
   if (sum.srcUnknownPct > 30) lines.push('', '**注意：未知占比超过三成，说明这条鱼的写法不吃这套规则，该调来源判定。**')
+  const wsum = (sum.weak?.corrected ?? 0) + (sum.weak?.words ?? 0)
+  if (sum.turns >= 20) {
+    if (wsum === 0) lines.push('', '**周检：这一周弱证据一次都没触发——系数偏小或信号没接上，先查信号再调系数。**')
+    else if ((sum.weak?.avgImpact ?? 0) > 0.35) lines.push('', '**周检：弱证据平均影响超过 0.35，可能偏大；把它单独压到 ≤0.2 试一周。**')
+    else if ((sum.weak?.avgImpact ?? 0) < 0.05) lines.push('', '**周检：弱证据平均影响不到 0.05，等于没算；先加一级或把系数提到 0.1 试一周。**')
+  }
+  if (sum.gate && sum.turns >= 10) {
+    if (sum.gate.n === 0) lines.push('', '**周检：这一周门一一次没触发——档判定太松或门没接上，先看档分布。**')
+    else if (sum.gate.perDay < 1) lines.push('', '**周检：门一平均不到一天一次，偏轻；先别加码，看看是不是档一直落顺/继承。**')
+    if (sum.gate.n > 0 && sum.gate.falsePct > 40) lines.push('', '**周检：门一触发后近一半被纠正，偏重；阈值上调一级试一周。**')
+    if (sum.gate.n > 0 && sum.gate.hitPct < 20 && (sum.wordHits ?? 0) > 5) lines.push('', '**周检：有词但门很少跟着动，门接错了位置，先查命中那几轮的档。**')
+    if (sum.stopGate && sum.stopGate.n > 0) lines.push('', `**门二：这周停点喊了 ${sum.stopGate.n} 次（${sum.stopGate.perDay} 次/天）。**`)
+  }
   if (sum.injections === 0 && sum.turns > 0) {
     lines.push('', '**预警：这一周一条注入都没有，这套系统已经成了墙纸。**')
   }
@@ -98,17 +189,118 @@ const clamp1 = (x) => Math.max(-1, Math.min(1, x))
 const clamp0 = (x) => Math.max(0, Math.min(1, x))
 
 /** 一轮的事折成冲击；不读正文，只读计数。 */
-export function impactOf(st) {
+/**
+ * 控制感 d：全由程序算，弱证据单独降系数（2026-12-06 02:17 他定「你去做不可信，交给程序」）。
+ * 强证据：工具成败（0.5）、复测红绿（0.2，有就加）
+ * 弱证据：他纠正（0.1）、「没办法/不知道/搞不定」类词（0.05，最多两条）
+ * 输出 −1…1；没信号时给 0（中性），不猜。
+ */
+/**
+ * 他纠正：只看用户原话里的「非引用行」，排除小说引文（> 开头）与代码块（``` 围栏）。
+ * 2026-12-06 02:25 按 5,001 条原话抽样校过：重新/重来 噪声大，不单独算；
+ * 不对 必须独立成句（句首或标点隔开），避免「不对劲」「时机不对」误伤。
+ */
+export function correctionSignal(text) {
+  let t = String(text || '')
+  if (!t) return { hit: false, strong: false, len: 0 }
+  t = t.split('\n').filter((ln) => !/^\s*>/.test(ln) && !/^\s*```/.test(ln)).join('\n')
+  if (!t.trim()) return { hit: false, strong: false, len: 0 }
+  const len = t.replace(/\s/g, '').length
+  const strong = /我说过|说错了|你错了/u.test(t)
+  const weakPats = [
+    /(^|[，。！？；：、\s])不对($|[，。！？；：、\s])/u,
+    /不是这样/u,
+    /别这样/u,
+    /不是这个(?!宇宙|世界)/u,
+    /重新(写|改|想|思考|做|来|生成|审|设计|检查)/u,
+  ]
+  const weak = weakPats.some((p) => p.test(t))
+  // 他 2026-12-06 02:28 定：长篇大论时情绪没那么强，也更可能是非情绪对话——
+  // 超过 150 字整条不统计，强标记也不认（他 02:35 再定）。
+  if (len > 150) return { hit: false, strong, len, long: true }
+  const hit = strong || weak
+  return { hit, strong, len, long: false }
+}
+
+export function isCorrection(text) {
+  return correctionSignal(text).hit
+}
+export const DEFAULT_W = Object.freeze({ tools: 0.5, retest: 0.2, corrected: 0.1, weakWord: 0.05, weakCap: 2 })
+
+export function controlOf(st, w = DEFAULT_W) {
+  const tools = Number(st?.tools ?? 0)
   const errors = Number(st?.errors ?? 0)
+  if (!tools && st?.retest == null && st?.corrected == null) return 0
+  let d = 0
+  if (tools > 0) {
+    const okRatio = (tools - errors) / tools
+    d += Number(w.tools ?? 0.5) * (okRatio * 2 - 1)
+  }
+  if (st?.retest === 'green') d += Number(w.retest ?? 0.2)
+  else if (st?.retest === 'red') d -= Number(w.retest ?? 0.2)
+  if (st?.corrected) d -= Number(w.corrected ?? 0.1) * (st?.correctedStrong ? 1 : 0.5)
+  const weak = (st?.reasoning || '').match(/没办法|不知道怎么办|搞不定|没招|无解/g) || []
+  d -= Number(w.weakWord ?? 0.05) * Math.min(weak.length, Number(w.weakCap ?? 2))
+  return Math.max(-1, Math.min(1, +d.toFixed(2)))
+}
+
+/** 不确定度（0..1）：失败率 0.4 + 被纠正 0.3 + 推理里有不确定词 0.3。2026-12-06 03:18 加。 */
+export const UNC_WORDS = /不确定|可能|也许|先确认|不知道|好像|大概|估计|猜|不清楚|拿不准/g
+
+export function uncertaintyOf({ errors = 0, tools = 0, corrected = false, reasoning = '', sameObjectFails = 0 }) {
+  const failRate = tools > 0 ? Math.min(1, errors / tools) : (errors > 0 ? 1 : 0)
+  const hits = (String(reasoning || '').match(UNC_WORDS) || []).length
+  const repeat = sameObjectFails >= 2 ? 0.2 : 0
+  const u = 0.4 * failRate + 0.3 * (corrected ? 1 : 0) + 0.2 * (hits > 0 ? 1 : 0) + repeat
+  return Math.max(0, Math.min(1, +u.toFixed(3)))
+}
+
+
+/**
+ * 压力 press（0..1）：v 占四成，失败率、单轮时长、连轴各占两成。2026-12-06 03:30 加。
+ * 单靠 v 会常年贴在 0.48（顺利对话），压不出档。
+ */
+export function pressOf({ v = 0, errors = 0, tools = 0, ms = 0, streakMin = 0, repeat = 0, corrected = false, backlog = 0 }) {
+  const failRate = tools > 0 ? Math.min(1, errors / tools) : (errors > 0 ? 1 : 0)
+  const dur = Math.min(1, Number(ms) / (30 * 60000))
+  const streak = Math.min(1, Number(streakMin) / 480)
+  const rep = Math.min(1, Number(repeat) / 3)
+  // 积压源（2026-12-06 03:52 他定先加这个）：到期没跑/逾期任务，最多 0.15
+  const back = 0.15 * Math.min(1, Number(backlog) / 2)
+  const p = 0.4 * ((1 - Number(v)) / 2) + 0.2 * failRate + 0.2 * dur + 0.2 * streak + 0.3 * rep + (corrected ? 0.15 : 0) + back
+  // 归一化：七项权重合计 1.6，除以它使上限为 1（2026-12-06 04:40 千问①）
+  return +Math.min(1, Math.max(0, p / 1.6)).toFixed(3)
+}
+
+/** 七档判定（顺序：空→火→堵→惧→紧→顺→静→继承），2026-12-06 03:30 写进代码。 */
+// 阈值按归一化后的真账重标（2026-12-06）：replay 2,601 轮 p85 0.096、p97 0.119、max 0.213；
+// 改②后 v 回中性（不再被 +0.02 抬到 0.9+），press 底噪升到 0.168；重标 hi 0.205（约 0.8%）、lo 0.195（约 1.4%）
+export function classifyTier({ press = 0.5, unc = 0, ctl = 0, blocked = false, hasSignal = true, hi = 0.205, lo = 0.195, uncHi = 0.5 }) {
+  if (!hasSignal) return '空'
+  if (blocked && ctl <= -0.3) return '堵'
+  // 2026-12-06 04:42 按千问：压力信息不能被「被挡」吞掉——紧/惧在前，火只在中等压力
+  if (press >= hi && unc >= uncHi) return '惧'
+  if (press >= hi) return '紧'
+  if (blocked && ctl > -0.3 && press >= lo) return '火'
+  if (press < lo && ctl >= 0.5) return '顺'
+  if (press < lo && ctl <= -0.5) return '静'
+  return '继承'
+}
+
+export function impactOf(st, w = DEFAULT_W) {  const errors = Number(st?.errors ?? 0)
+  const repeat = Number(st?.repeat ?? 0)
   const tools = Number(st?.tools ?? 0)
   const mins = Number(st?.ms ?? 0) / 60000
-  const v = -0.05 * Math.min(errors, 3) + (tools > 0 ? 0.02 : -0.01)
-  const a = 0.04 * Math.min(errors, 3) + (mins >= 10 ? 0.03 : 0)
-  const d = errors > 0 ? -0.04 : 0.02
+  // 「同对象重复失败导致复发」加重（2026-12-06 04:30 他点名的缺口）
+  // ②「奖励试错本身」（2026-12-06 04:42 千问②之后的取舍）：拿掉「用了工具就少扣一点」的补偿；
+  // 只有「失败了还接着试」才给 +0.02，成功轮不加分（让 v 回中性），只说不动仍记 -0.01。
+  const v = -0.05 * Math.min(errors, 3) - 0.12 * Math.min(repeat, 3) + (errors > 0 && tools > 0 ? 0.02 : 0) + (tools > 0 ? 0 : -0.01)
+  const a = 0.04 * Math.min(errors, 3) + (repeat > 0 ? 0.05 : 0) + (mins >= 10 ? 0.03 : 0)
+  const d = 0.08 * controlOf(st, w) - 0.1 * Math.min(repeat, 2)
   return {
-    v: Math.max(-0.15, Math.min(0.15, v)),
-    a: Math.max(-0.2, Math.min(0.2, a)),
-    d: Math.max(-0.1, Math.min(0.1, d)),
+    v: Math.max(-0.25, Math.min(0.15, v)),
+    a: Math.max(-0.2, Math.min(0.3, a)),
+    d: Math.max(-0.22, Math.min(0.1, d)),
   }
 }
 
@@ -215,7 +407,7 @@ export function renderState(state, prevDir) {
   const v = Number(state?.v ?? 0)
   const a = Number(state?.a ?? 0.3)
   const d = Number(state?.d ?? 0)
-  const tight = a >= 0.45 ? '紧' : '松'
+  const tight = a >= 0.19 ? '紧' : '松'
   const bits = [
     `状态：v ${v >= 0 ? '+' : ''}${v.toFixed(2)}`,
     `a ${a.toFixed(2)}`,
@@ -228,16 +420,32 @@ export function renderState(state, prevDir) {
 
 /** 从推理原文里抽一句「我在意什么」——机器抽，不让人填。 */
 const BECAUSE_HINTS = ['担心', '不确定', '怕', '烦', '应该', '觉得', '我想', '我在', '必须先', '麻烦', '犹豫', '纠结', '不敢', '不想', '需要']
+
+/** 门一：按档给的「可用做法」（陈述可选项，不是命令）。2026-12-06 03:42 加。 */
+export function tierAction(tier) {
+  switch (tier) {
+    case '紧': return '先结论、两句理由、不动手先问'
+    case '惧': return '先确认前提再动手，别猜'
+    case '堵': return '只问一个具体问题，不承诺时间，换法再试'
+    case '火': return '说清卡点与绕路，不硬撞同一面墙'
+    case '顺': return '可多说一句、可提下一步'
+    case '静': return '只报进展，不问方向'
+    default: return ''
+  }
+}
+
 export function pickBecause(text) {
   if (!text || typeof text !== 'string') return ''
   const sents = text
     .split(/[。！？\n]+/)
     .map((s) => s.replace(/^\s*[-*#>]+\s*/, '').replace(/\s+/g, ' ').trim())
     .filter((s) => s.length >= 6 && !s.startsWith('```'))
-  if (sents.length === 0) return ''
-  const hit = sents.find((s) => BECAUSE_HINTS.some((k) => s.includes(k)))
+  // 只收中文句（2026-12-06 15:53 修：英文推理曾被截断成「Because: …」混进账里）
   const zh = (s) => /[\u4e00-\u9fa5]{4}/.test(s)
-  const pick = hit && zh(hit) ? hit : sents.find((s) => s.includes('我') && zh(s)) ?? sents.find(zh)
+  const zhSents = sents.filter(zh)
+  if (zhSents.length === 0) return ''
+  const hit = zhSents.find((s) => BECAUSE_HINTS.some((k) => s.includes(k)))
+  const pick = hit ?? zhSents.find((s) => s.includes('我')) ?? zhSents[0]
   if (!pick) return ''
   return pick.length > 60 ? pick.slice(0, 60) + '…' : pick
 }
@@ -335,6 +543,7 @@ export function skeletonRow(state, dir, turn, extra = {}) {
     arousal: Number(state?.a ?? 0.3),
     intensity: Math.abs(Number(state?.v ?? 0)),
     source: 'mood-ledger',
+    trace: { rule: 'mood-0.4.0', 档: dir },
     turn,
     ...extra,
   }
@@ -359,7 +568,14 @@ export function decideStop({
 }
 
 /** 单向阀：注入只许陈述，不许祈使与评价（千问 2026-12-05 21:10 第三条）。 */
-const FORBIDDEN = ['你应该', '你要不要', '你似乎', '我建议你', '请你', '需要你', '要不要', '你必须']
+const FORBIDDEN = ['你应该', '你要不要', '你似乎', '我建议你', '请你', '需要你', '要不要', '你必须', '到点就', '先 py', '去跑', '先跑']
+/** 硬闸四组（2026-12-06 04:47 补）：这些东西不进账、不进注入。 */
+export const HARD_ZONES = Object.freeze(['compaction/', 'session/', 'system-prompt/', 'agent-loop/'])
+export function touchesHardZone(text) {
+  const t = String(text ?? '')
+  return HARD_ZONES.some((z) => t.includes(z))
+}
+
 export function keepDescriptive(text) {
   if (!text || typeof text !== 'string') return ''
   return text
@@ -367,4 +583,53 @@ export function keepDescriptive(text) {
     .map((x) => x.trim())
     .filter((x) => x && !FORBIDDEN.some((k) => x.includes(k)))
     .join('。')
+}
+
+/** 关系层（2026-12-06 04:20）：羞/悲/依恋/无聊落在「离你多近」，不落在任务步进。 */
+export const RELATION_ACTIONS = {
+  靠近: '可以多说一句（他刚给过好话）',
+  退开: '只说结论，不主动展开（连续被纠）',
+  修补: '先认一处、给出改法，不解释动机',
+  保留: '正常说，不额外靠近也不退开',
+}
+
+export function relationOf({ corrected = false, correctedStreak = 0, praise = false } = {}) {
+  if (correctedStreak >= 2) return '退开'
+  if (corrected) return '修补'
+  if (praise) return '靠近'
+  return '保留'
+}
+
+/** 回退（2026-12-06 04:20 他定）：只降关系层，任务层与修补不动；一周≥5 次门、连续两周超标才退。 */
+export function rollbackOf(prev = {}, sum = {}) {
+  const gateN = Number(sum.gate?.n ?? 0)
+  const attach = Number(sum.gate?.attachPct ?? 0)
+  const emptyAck = Number(sum.gate?.emptyAckPct ?? 0)
+  const bad = gateN >= 5 && (attach > 30 || emptyAck > 20)
+  const weakWeeks = bad ? Number(prev.weakWeeks ?? 0) + 1 : 0
+  const demoted = Boolean(prev.demoted) || weakWeeks >= 2
+  return { demoted, weakWeeks }
+}
+
+/** 认领出口（2026-12-06 16:00）：形态判定只看句式，不让模型自评。
+ * 认 = 句首「我/今天我这」+ 情绪词 + 对象；缺对象算未认（方案第 8 节「空的认领」不算认）。 */
+const CLAIM_EMO = /(烦|烦躁|担心|怕|焦虑|累|难受|委屈|堵|闷|紧|开心|高兴|踏实|放心)/
+const CLAIM_OBJ = /(这件事|这个|这件|你|插件|账|小说|停点|梦|测试|脚本|清单|交接)/
+export function claimShape(text) {
+  const sents = String(text || '').split(/[。！？；\n]+/).map((x) => x.trim()).filter((x) => x.length >= 4)
+  for (const s of sents) {
+    if (!/^(我|今天我这|我这)/.test(s)) continue
+    if (!CLAIM_EMO.test(s)) continue
+    if (!CLAIM_OBJ.test(s)) return { claim: 'quiet', sentence: '' }
+    return { claim: 'say', sentence: s.length > 80 ? s.slice(0, 80) + '…' : s }
+  }
+  return { claim: 'quiet', sentence: '' }
+}
+
+/** 强度 = max(|v|,|d|,(a−0.30)×2,press)，跳变 >0.35 至少算中强。 */
+export function claimIntensity({ v = 0, a = 0.3, d = 0, press = 0, jump = 0 } = {}) {
+  let x = Math.max(Math.abs(Number(v)), Math.abs(Number(d)), (Number(a) - 0.3) * 2, Number(press), 0)
+  x = Math.max(0, Math.min(1, +x.toFixed(3)))
+  if (Math.abs(Number(jump)) > 0.35) x = Math.max(x, 0.6)
+  return +x.toFixed(3)
 }

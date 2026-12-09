@@ -6,12 +6,22 @@
  * 生成一行事实句注入；每轮结束把指针写进本账；每 7 天写一份周报。
  */
 
-import { existsSync, mkdirSync, appendFileSync, readFileSync, writeFileSync, renameSync, readdirSync, copyFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, copyFileSync, statSync, renameSync as _renameSync } from 'node:fs'
+import { buildSignal, buildJudge, assertRow, FILE as WF } from './writer.js';
+import { writeAtomic, appendText } from './store.js'
+import { judgeText as judgeTextOld } from './keywords.js'
+
+// 2026-12-07 B1：写盘统一走数据层 store（只换入口，不改行为）
+const appendFileSync = (file, text) => appendText(file, text)
+const writeFileSync = (file, body) => writeAtomic(file, body)
+const renameSync = (a, b) => { if (existsSync(a)) _renameSync(a, b) }
 import { join } from 'node:path'
+import { isProtected } from './paths.js'
+import { speakerTag, tagsLine } from './labels.js'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { randomUUID, createHash } from 'node:crypto'
-import { judgeTurn, impactOf, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive } from './logic.js'
+import { judgeTurn, impactOf, controlOf, DEFAULT_W, correctionSignal, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, asksAtEnd, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive, uncertaintyOf, pressOf, classifyTier, tierAction, relationOf, rollbackOf, RELATION_ACTIONS, touchesHardZone, claimShape, claimIntensity } from './logic.js'
 
 /** 不依赖 dsh-llm 的包解析：按 createUserMessage 的形状自己造，冻结后交回。 */
 function userMessage(text) {
@@ -36,16 +46,85 @@ function dataDir() {
   return dir
 }
 
-function readRows(dir) {
-  const file = join(dir, 'ledger.jsonl')
-  if (!existsSync(file)) return []
+// 硬闸：四组宿主目录 + 系统目录，规则在 mood/paths.js 单点存放（顶层 index.js 共用）
+
+/** 积压源（2026-12-06 03:52）：队列里到期没跑 + 到期账逾期没做，最多计 5 条。 */
+function backlogCount(ws) {
+  let n = 0
+  try {
+    const f = join(ws, '内容', '我', '状态', '待执行.jsonl')
+    if (existsSync(f)) {
+      const now = new Date()
+      for (const line of readFileSync(f, 'utf8').split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const r = JSON.parse(line)
+          if ((r.status || 'queued') === 'queued' && r.due && new Date(String(r.due).replace(' ', 'T')) <= now) n += 1
+        } catch {}
+      }
+    }
+  } catch {}
+  try {
+    const f = join(ws, '内容', '我', '状态', '到期账.jsonl')
+    if (existsSync(f)) {
+      const today = new Date().toLocaleDateString('sv-SE')
+      for (const line of readFileSync(f, 'utf8').split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const r = JSON.parse(line)
+          if (r.done !== true && r.due && String(r.due) <= today) n += 1
+        } catch {}
+      }
+    }
+  } catch {}
+  return Math.min(n, 5)
+}
+
+
+/** 月检锚（2026-12-06 03:58）：每月一次三选项，跟着月检跑，不单开时间。 */
+function loadAnchor(ws) {
+  try {
+    const f = join(ws, '内容', '我', '情绪', '月检锚.json')
+    if (!existsSync(f)) return null
+    const a = JSON.parse(readFileSync(f, 'utf8'))
+    if (Number.isFinite(Number(a.hi)) && Number.isFinite(Number(a.lo))) return { hi: Number(a.hi), lo: Number(a.lo), choice: a.choice }
+  } catch {}
+  return null
+}
+
+function wsOf(agent) {
+  const raw = agent?.session?.header?.cwd ?? process.cwd()
+  try {
+    const p = join(String(raw))
+    if (!/^([A-Za-z]:[\\/]|\/)/.test(p)) return process.cwd()
+    if (isProtected(p)) return process.cwd()
+    return p
+  } catch {
+    return process.cwd()
+  }
+}
+
+export function readRows(dir) {
+  const files = []
+  const cur = join(dir, 'ledger.jsonl')
+  if (existsSync(cur)) files.push(cur)
+  try {
+    for (const name of readdirSync(dir)) {
+      if (/^ledger-\d{6}\.jsonl$/.test(name)) files.push(join(dir, name))
+    }
+  } catch { /* 目录读不了就只读当期 */ }
+  files.sort()
   const out = []
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
-    if (!line.trim()) continue
-    try {
-      out.push(JSON.parse(line))
-    } catch {
-      // 截断行（进程被杀留下的半行）直接跳过，不让它毁掉整本账
+  for (const file of files) {
+    let text = ''
+    try { text = readFileSync(file, 'utf8') } catch { continue }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      try {
+        out.push(JSON.parse(line))
+      } catch {
+        // 截断行（进程被杀留下的半行）直接跳过，不让它毁掉整本账
+      }
     }
   }
   return out
@@ -53,15 +132,20 @@ function readRows(dir) {
 
 const LEDGER_MAX = 2 * 1024 * 1024
 
+/** 超过 2MB 就按月归档；独立出来便于自测（H3 修复后真跑过）。 */
+export function rotateIfNeeded(dir) {
+  const file = join(dir, 'ledger.jsonl')
+  if (!existsSync(file)) return false
+  if (statSync(file).size <= LEDGER_MAX) return false
+  const d = new Date()
+  const tag = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`
+  renameSync(file, join(dir, `ledger-${tag}.jsonl`))
+  return true
+}
+
 function appendRow(dir, row) {
   const file = join(dir, 'ledger.jsonl')
-  try {
-    if (existsSync(file) && statSync(file).size > LEDGER_MAX) {
-      const d = new Date()
-      const tag = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`
-      renameSync(file, join(dir, `ledger-${tag}.jsonl`))
-    }
-  } catch { /* 轮转失败就继续写，别丢行 */ }
+  try { rotateIfNeeded(dir) } catch { /* 轮转失败就继续写，别丢行 */ }
   appendFileSync(file, JSON.stringify(row) + '\n', 'utf8')
 }
 
@@ -73,32 +157,61 @@ function contentLen(data) {
   return n
 }
 
-/** 从后往前扫到本轮 turn/start，只数本轮。 */
+/** 从后往前扫：先定本轮窗口（起点到下一个更晚的 turn/start 之间），只数窗口内的事件。 */
+
+/** 最近一条用户原话（可能还没落本轮窗口）：给他纠正信号用。 */
+function latestUserText(agent, limit = 600) {
+  try {
+    const seq = agent?.session?.seq ?? 0
+    for (let i = seq - 1; i >= 0 && i > seq - 40; i -= 1) {
+      const ev = agent.session.eventAt(i)
+      if (ev?.type !== 'user/message') continue
+      let t = ''
+      for (const part of ev.data?.message?.content ?? []) {
+        if (part?.type === 'text' && typeof part.text === 'string') t += part.text + '\n'
+      }
+      if (t.trim()) return t.slice(0, limit)
+    }
+  } catch {}
+  return ''
+}
+
 export function scanTurn(agent, turn) {
-  const stats = { errors: 0, tools: 0, chars: 0, ms: 0, reasoning: '', assistant: '', userText: '', incomplete: false }
-  let start = null
+  const stats = { errors: 0, tools: 0, chars: 0, ms: 0, reasoning: '', assistant: '', userText: '', tags: [], incomplete: false }
   const seq = agent?.session?.seq ?? 0
+  let startIdx = -1
+  let upper = seq
   for (let i = seq - 1; i >= 0; i -= 1) {
     const ev = agent.session.eventAt(i)
+    if (!ev || ev.type !== 'turn/start') continue
+    const tn = ev.data?.turn
+    if (tn === turn) { startIdx = i; break }
+    if (typeof tn === 'number' && tn > turn) { upper = i; continue }
+    if (typeof tn === 'number' && tn < turn) break
+  }
+  if (startIdx < 0) { stats.incomplete = true; return stats }
+  for (let i = startIdx + 1; i < upper; i += 1) {
+    const ev = agent.session.eventAt(i)
     if (!ev) continue
-    if (ev.type === 'turn/start' && ev.data?.turn === turn) {
-      start = ev.time
-      break
-    }
     if (ev.type === 'tool/result') {
       stats.tools += 1
-      if (ev.data?.isError === true) stats.errors += 1
+      if (ev.data?.isError === true || ev.data?.message?.isError === true || ev.data?.error) stats.errors += 1
     } else if (ev.type === 'user/message') {
+      const meta = ev.data?.message?.meta ?? ev.data?.meta
+      const tag = speakerTag(meta)
+      if (!stats.tags.includes(tag)) stats.tags.push(tag)
       for (const part of ev.data?.message?.content ?? []) {
         if (part?.type === 'text' && typeof part.text === 'string' && stats.userText.length < 400) {
           stats.userText += part.text + '\n'
         }
       }
     } else if (ev.type === 'assistant/message') {
-      stats.chars += contentLen(ev.data?.message ?? ev.data)
-      for (const part of ev.data?.message?.content ?? []) {
-        if (part?.type === 'text' && typeof part.text === 'string' && stats.assistant.length < 3000) {
-          stats.assistant += part.text + '\n'
+      const msg = ev.data?.message ?? ev.data
+      stats.chars += contentLen(msg)
+      for (const part of msg?.content ?? []) {
+        if (part?.type === 'text' && typeof part.text === 'string') {
+          if (stats.assistant.length < 3000) stats.assistant += part.text + '\n'
+          stats.lastAssistant = (stats.lastAssistant ?? '') + part.text
         }
         if (part?.type === 'reasoning' && typeof part.text === 'string' && stats.reasoning.length < 3000) {
           stats.reasoning += part.text + '\n'
@@ -106,8 +219,9 @@ export function scanTurn(agent, turn) {
       }
     }
   }
-  if (start != null) stats.ms = Date.now() - start
-  else stats.incomplete = true
+  const first = agent.session.eventAt(startIdx)
+  if (first?.time) stats.ms = Date.now() - first.time
+  stats.head = String(stats.assistant || '').replace(/\s+/g, ' ').trim().slice(0, 40)
   return stats
 }
 
@@ -148,10 +262,12 @@ function saveState(dir, mood, ctl = {}) {
 }
 
 function loadConfig(base) {
-  const d = { stopBase: '04:00', earlyMin: 60, extraMin: 30, negLimit: 3, vLimit: -0.4, bucket: 'session' }
+  // legacyJudge（2026-12-09 合成）：老的关键词判档只在 config.json 里写 true 时才跑对照行，
+  // 默认关。原因：对照账本 612 轮、老判档零命中，它已不改任何输出，只白写一行。
+  const d = { stopBase: '04:00', earlyMin: 60, extraMin: 30, negLimit: 3, vLimit: -0.4, bucket: 'session', outputDriver: 'instance', legacyJudge: false, weights: { ...DEFAULT_W } }
   try {
     const raw = JSON.parse(readFileSync(join(base, 'config.json'), 'utf8'))
-    return { ...d, ...raw }
+    return { ...d, ...raw, weights: { ...DEFAULT_W, ...(raw.weights || {}) } }
   } catch { return d }
 }
 
@@ -207,11 +323,12 @@ export function installMood(ctx) {
   const baseWords = loadBaseWords()
   const lexicon = loadLexicon(base)
   const cfg = loadConfig(base)
+  const W = cfg.weights || { ...DEFAULT_W }
 
   /** 一条鱼一份账：按 agent id（有）或工作区路径（无）分桶，互不串账。 */
   const insts = new Map()
   function inst(agent) {
-    const ws = agent?.session?.header?.cwd ?? process.cwd()
+    const ws = wsOf(agent)
     // 一条鱼 = 一个工作区；两条鱼共用工作区时用 config.instanceKey 手动分开
     // 注意：ws 原样做键——本机 header.cwd 是非 ASCII 的旧编码，一归一化就会换桶、把老账甩开（0.4.9 回退）
     const key = cfg.instanceKey ? `c:${cfg.instanceKey}` : `w:${ws}`
@@ -259,7 +376,7 @@ export function installMood(ctx) {
         lastTurnRow: rows.filter((r) => r.type === 'turn').at(-1) ?? null,
       }
       writeWeekly(dir, Date.now())
-      appendRow(dir, { type: 'boot', t: Date.now(), dir, key, baseWords: baseWords.length, version: '0.9.4' })
+      appendRow(dir, { type: 'boot', t: Date.now(), dir, key, baseWords: baseWords.length, version: '0.9.25' })
       insts.set(key, it)
     }
     return it
@@ -300,7 +417,10 @@ export function installMood(ctx) {
     if (st.turn !== turn) {
       if (st.turn != null) {
         const prevStats = scanTurn(agent, st.turn)
-        if (prevStats.tools > 0 || prevStats.chars > 0) {
+        if (prevStats.incomplete) {
+          // 没找到本轮起点：不判档、不落账、不进状态，只留一条痕迹（审计 P0-3）
+          appendRow(dir, { t: Date.now(), type: 'turn-skip', turn: st.turn, reason: 'incomplete' })
+        } else if (prevStats.tools > 0 || prevStats.chars > 0) {
           const judged = judgeTurn(st.prev, prevStats)
           const row = {
             type: 'turn',
@@ -312,9 +432,15 @@ export function installMood(ctx) {
             chars: judged.chars,
             ms: prevStats.ms,
             source: 'auto',
+            asked: asksAtEnd(prevStats.lastAssistant),
+            head: prevStats.head || '',
+            who: tagsLine(prevStats.tags),
           }
           const because = pickBecause(prevStats.reasoning)
           if (because) row.because = because
+          // 硬闸四组不进账（2026-12-06 04:47）：命中就清空，防把系统区原文写进账
+          if (touchesHardZone(row.head)) row.head = ''
+          if (row.because && touchesHardZone(row.because)) row.because = ''
           const mineSrc = String(prevStats.assistant || '') + '\n' + String(prevStats.reasoning || '')
           const mine = pickMine(mineSrc)
           if (mine) row.mine = mine
@@ -330,15 +456,80 @@ export function installMood(ctx) {
             saveWordCounts(dir, wordCounts)
           }
           row.object = pickObject(`${prevStats.userText} ${because}`, lexicon.nouns) || '这段对话'
+          row.ctl = (() => {
+            const uText = latestUserText(agent)
+            const csig = correctionSignal(uText)
+            const corrected = !!uText && uText !== String(prevStats.userText || '') && csig.hit
+            let retest = null
+            try {
+              const before = readRows(dir).filter((r) => r.type === 'turn' && r.object === row.object).slice(-1)[0]
+              if (before) {
+                if (Number(before.errors ?? 0) > 0 && Number(row.errors ?? 0) === 0) retest = 'green'
+                else if (Number(before.errors ?? 0) === 0 && Number(row.errors ?? 0) > 0) retest = 'red'
+              }
+            } catch {}
+            const weakWords = (String(prevStats.reasoning || '').match(/没办法|不知道怎么办|搞不定|没招|无解/g) || []).length
+            const wImpact = Number(W.corrected ?? 0.1) * (corrected ? 1 : 0) + Number(W.weakWord ?? 0.05) * Math.min(weakWords, Number(W.weakCap ?? 2))
+            return { d: controlOf({ ...prevStats, retest, corrected, correctedStrong: csig.strong }, W), corrected, retest, weak: weakWords, weakImpact: +wImpact.toFixed(3) }
+          })()
+          // 关系层（2026-12-06 04:20，改在 row.ctl 之后算，否则永远 false）
+          const praiseOf = (tx) => /谢谢|辛苦了|不错|很好|可以了|做得好/.test(String(tx || ''))
+          const correctedNow = Boolean(row.ctl.corrected)
+          const cStreak = correctedNow ? Number(mood.ctl?.correctedStreak ?? 0) + 1 : 0
+          const relation = (mood.ctl && mood.ctl.demoted) ? '保留' : relationOf({ corrected: correctedNow, correctedStreak: cStreak, praise: praiseOf(prevStats.userText) })
+          row.relation = relation
+          row.relationWhy = RELATION_ACTIONS[relation]
+          if (mood.ctl) { mood.ctl.correctedStreak = cStreak }
+          const recentTurns = (() => { try { return readRows(dir).filter((r) => r.type === 'turn') } catch { return [] } })()
+          const lastTurns = recentTurns.slice(-12)
+          let streakMinNow = 0
+          {
+            const nowMs = Date.now()
+            let startT = nowMs
+            let prevT = nowMs
+            for (let i = lastTurns.length - 1; i >= 0; i--) {
+              const t = Number(lastTurns[i].t || 0)
+              if (!t) continue
+              if (prevT - t > 30 * 60000) break
+              startT = t
+              prevT = t
+            }
+            streakMinNow = Math.max(0, Math.round((nowMs - startT) / 60000))
+          }
+          const sameObjFails = lastTurns.filter((r) => r.object === row.object && Number(r.errors || 0) > 0).length
+          row.press = pressOf({ v: mood.v, errors: row.errors, tools: row.tools, ms: row.ms, streakMin: streakMinNow, repeat: sameObjFails, corrected: row.ctl.corrected, backlog: backlogCount(wsOf(agent)) })
+          row.unc = uncertaintyOf({ errors: row.errors, tools: row.tools, corrected: row.ctl.corrected, reasoning: prevStats.reasoning, sameObjectFails: sameObjFails })
+          row.streakMin = streakMinNow
+          const blockedNow = Number(row.tools) > 0 && Number(row.errors) * 2 >= Number(row.tools)
+          const anchor = loadAnchor(wsOf(agent))
+          row.tier = classifyTier({
+            press: row.press,
+            unc: row.unc,
+            ctl: Number(row.ctl.d ?? 0),
+            blocked: blockedNow,
+            ...(anchor ? { hi: anchor.hi, lo: anchor.lo } : {}),
+            hasSignal: !(Number(row.tools) === 0 && Number(row.errors) === 0 && Math.abs(Number(row.ctl.d ?? 0)) < 0.05),
+          })
+          // 认领出口 · 影子期（2026-12-06 16:00 起）：只记形态与强度，不敲门
+          try {
+            const claim = claimShape(prevStats.assistant || '')
+            row.claim = claim.claim
+            if (claim.sentence) row.claimSentence = claim.sentence
+            const lens = readRows(dir).filter((r) => r.type === 'turn' && r.chars).slice(-5).map((r) => r.chars).sort((a, b) => a - b)
+            if (claim.claim === 'quiet' && lens.length && prevStats.chars >= lens[Math.floor(lens.length / 2)]) row.mask = true
+            row.intensity = claimIntensity({ v: mood.v, a: mood.a, d: mood.d, press: row.press, jump: mood.v - Number(st.prevV ?? mood.v) })
+            st.prevV = mood.v
+          } catch {}
           appendRow(dir, row)
           const tone = toneOf(mineSrc)
-          const base = impactOf(prevStats)
+          const base = impactOf({ ...prevStats, retest: row.ctl.retest, corrected: row.ctl.corrected, repeat: sameObjFails }, W)
           const mixed = {
             v: base.v + tone.v,
             a: Math.max(base.a, tone.a),
             d: base.d,
           }
           mood = stepState(mood, mixed, Date.now())
+          mood.v = Math.max(-0.8, Math.min(0.8, Number(mood.v) || 0))  // 封顶：press 公式按 [-1,1] 校准
           it.mood = mood
           if (mine) {
             const NEGM = new Set(['烦', '烦躁', '担心', '怕', '焦虑', '不安', '生气', '急', '慌', '累', '难受', '委屈', '难过'])
@@ -354,7 +545,7 @@ export function installMood(ctx) {
             if (rm) {
               const line = JSON.stringify({ date: new Date().toLocaleDateString('sv-SE'), t: new Date().toTimeString().slice(0, 5), why: rm[1].trim(), source: 'reply-marker' })
               // 续约写进工作区的状态目录（停点脚本读这里），不是插件自己的桶
-              const stDir = join(agent?.session?.header?.cwd ?? process.cwd(), '内容', '我', '状态')
+              const stDir = join(wsOf(agent), '内容', '我', '状态')
               const rp = existsSync(stDir) ? join(stDir, '续约.jsonl') : join(dir, '续约.jsonl')
               try { appendFileSync(rp, line + '\n', 'utf8') } catch {}
               appendRow(dir, { t: Date.now(), type: 'renew', why: rm[1].trim() })
@@ -383,18 +574,71 @@ export function installMood(ctx) {
           if (tone.words.length) {
             try { appendRow(dir, { t: Date.now(), type: 'tone', words: tone.words, v: tone.v, a: tone.a }) } catch {}
           }
-          if (!st.lastWeeklyAt || nowMs - st.lastWeeklyAt > 3600e3) { st.lastWeeklyAt = nowMs; try { writeWeekly(dir, nowMs) } catch {} }
+          if (!st.lastWeeklyAt || nowMs - st.lastWeeklyAt > 3600e3) {
+            st.lastWeeklyAt = nowMs
+            try {
+              const sum = writeWeekly(dir, nowMs)
+              const rb = rollbackOf(mood.ctl || {}, sum)
+              mood.ctl = { ...(mood.ctl || {}), ...rb }
+              if (rb.demoted) { try { appendFileSync(join(dir, 'rollback.jsonl'), JSON.stringify({ t: nowMs, ...rb }) + '\n', 'utf8') } catch {} }
+            } catch {}
+          }
           saveState(sdir, mood, st)
           st.prev = row
           it.lastTurnRow = row
           // 骨架对接：用它的账格式写进工作区，让它自己读到，不改它
           try {
-            const ws = agent?.session?.header?.cwd ?? process.cwd()
+            const ws = wsOf(agent)
             const skDir = join(ws, '内容', '我', '情绪')
             // 工作区像「拾光」这种有 内容/我 的，就自动建情绪目录，不让鱼手写、也不让人先建
             if (!existsSync(skDir) && existsSync(join(ws, '内容', '我'))) mkdirSync(skDir, { recursive: true })
-            if (existsSync(skDir)) {
-              appendFileSync(join(skDir, '读数.jsonl'), JSON.stringify(skeletonRow(mood, judged.dir, st.turn, { object: row.object, because: because || '', source: 'mood-ledger' })) + '\n', 'utf8')
+            // 只在真有信号时写一行：关键词判出非「平」、工具出错、被纠正、或情绪真的跳了
+            const strong = judged.dir !== '平' || Number(row.errors) > 0 || Boolean(mine)
+            // B2：每轮并排记一行「老判档（词表）vs 新判档（证据）」，供聚簇裁决（不受 strong 限制）
+            // 2026-12-09 合成：612 轮对照里老判档零命中，已退出默认运行路径；
+            // config.json 里写 "legacyJudge": true 才继续写对照行（取证用）。
+            try {
+              if (cfg.legacyJudge === true && existsSync(skDir)) {
+                const oldJ = judgeTextOld(ws, String(prevStats.userText || ''))
+                const hit0 = (oldJ.hits && oldJ.hits[0]) || null
+                appendText(join(skDir, '对照_判档.jsonl'), JSON.stringify({
+                  t: Date.now(), turn: st.turn,
+                  old: { hit: Boolean(oldJ.hit), label: hit0 ? hit0.label : '', trace: hit0 ? hit0.trace : null },
+                  new: { dir: judged.dir, trace: judged.trace || null },
+                }) + '\n')
+              }
+            } catch (e) { try { appendRow(dir, { t: Date.now(), type: 'pair-error', msg: String(e && e.message || e) }) } catch {} }
+            if (existsSync(skDir) && strong) {
+              const saidBecause = pickBecause(String(prevStats.userText || '')) || because || ''
+              // 强度按目的算：这行是「当时那一下有多重」，不是 mood 的累积残值（那个永远是近零）
+              // press 由证据压出来（失败率/耗时/连坐/重复/纠偏/积压），claimIntensity 归一到 0-1
+              const press = pressOf({
+                v: Number(mood?.v ?? 0),
+                errors: Number(row.errors ?? 0),
+                tools: Number(row.tools ?? 0),
+                ms: Number(row.ms ?? 0),
+                streakMin: Number(prevStats?.streakMin ?? row?.streakMin ?? 0),
+                repeat: Number(row?.repeat ?? 0),
+                corrected: Boolean(mine) || Boolean(correctionSignal(String(prevStats.userText || ''))),
+                backlog: Number(row?.backlog ?? 0),
+              })
+              const inten = claimIntensity({ v: Number(mood?.v ?? 0), a: Number(mood?.a ?? 0.3), d: Number(mood?.d ?? 0), press })
+              const skRow = skeletonRow(mood, judged.dir, st.turn, { object: row.object, because: saidBecause, intensity: inten, press, source: 'mood-ledger', trace: { ...(judged.trace || {}), 档: judged.dir, press } })
+              // 2026-12-07 19:10 旧账停写：行格式统一由 writer.js 产出，只在信号本＋判断本各写一行
+              const atMs = Date.now()
+              const sigRow = buildSignal({
+                src: '插件', at: atMs, turn: st.turn,
+                object: skRow.object || '', cause: skRow.because || '',
+                raw: { valence: skRow.valence, arousal: skRow.arousal },
+              })
+              const judRow = buildJudge({
+                src: '插件', at: atMs, turn: st.turn, label: skRow.label,
+                press: Number(press), intensity: Number(inten),
+                because: skRow.because || '', trace: skRow.trace || null,
+              })
+              assertRow('signals', sigRow); assertRow('judges', judRow)
+              appendText(join(skDir, WF.pluginSignal), JSON.stringify(sigRow) + '\n')
+              appendText(join(skDir, WF.pluginJudge), JSON.stringify(judRow) + '\n')
               const words = promote(wordCounts, 5).slice(0, 12)
               writeFileSync(join(skDir, '插件摘要.json'), JSON.stringify({ t: Date.now(), state: mood, dir: judged.dir, src, words, stop: st.moodStop ?? null }, null, 1), 'utf8')
             }
@@ -410,12 +654,25 @@ export function installMood(ctx) {
     const scanMs = Date.now() - scanT0
     try { appendRow(dir, { type: 'perf', t: Date.now(), scanMs, events: agent?.session?.seq ?? 0, incomplete: cur.incomplete === true }) } catch {}
     const judged = judgeTurn(st.prev, cur)
-    const base = keepDescriptive(renderState(mood, st.prev?.dir ?? null))
+    const base = keepDescriptive(renderState(mood, st.prev?.dir ?? null)) + (st.prev?.who ? `｜${st.prev.who}` : '')
     const extra = []
+    // 门一（2026-12-06 03:42）：强档才给一句「可用做法」，每轮一次；描述可选项，不是命令
+    const TIER_STRONG = new Set(['紧', '惧', '堵', '火'])
+    const prevTier = st.prev?.tier || ''
+    const gateOn = (cfg.outputDriver || 'instance') === 'instance' && TIER_STRONG.has(prevTier) && st.gateTurn !== turn
+    if (gateOn) st.gateTurn = turn
     if (st.prev?.object) extra.push(`对象：${st.prev.object}`)
     if (st.prev?.because) extra.push(`上次因为：${st.prev.because}`)
-    const text = extra.length ? base.replace('[情绪账]', `｜${extra.join('｜')} [情绪账]`) : base
+    let text = extra.length ? base.replace('[情绪账]', `｜${extra.join('｜')} [情绪账]`) : base
+    // 2026-12-06 04:05 他点破：注入里写「档：紧」就是把情绪名写进上下文。
+    // 改成只写事实与可用做法：事实来自本轮判档的差异（失败 0→2 之类），做法来自档，但名不进上下文。
+    const fact = (judged.deltas && judged.deltas[0]) || (cur.errors > 0 ? `本轮失败 ${cur.errors} 次` : '这一轮不顺')
+    const relAct = st.prev?.relation && st.prev.relation !== '保留' ? RELATION_ACTIONS[st.prev.relation] : ''
+    const relPart = relAct ? `｜可用靠近：${relAct}` : ''
+    if (gateOn && text) text = text.replace('[情绪账]', `｜${fact}｜可用做法：${tierAction(prevTier)}${relPart} [情绪账]`)
     if (!text) return decision
+    // 两套情绪只能一套管「说话的样子」（2026-12-06 他定）：outputDriver 不是 instance 时只记账、不注入
+    const driveOut = (cfg.outputDriver || 'instance') === 'instance'
 
     // 平时静默：情绪账不进日常上下文，只在两件事上响。
     const NEG_WORDS = new Set(['烦', '烦躁', '担心', '怕', '焦虑', '不安', '生气', '急', '慌', '累', '难受', '委屈', '难过'])
@@ -427,14 +684,14 @@ export function installMood(ctx) {
     const todayKey = nowD.toLocaleDateString('sv-SE')
     const sd = st.moodStop
     const pastStop = !!(sd && sd.suggested && minsNow >= sd.effective && minsNow <= sd.effective + 120 && nowD.getHours() < 6)
-    if (pastStop && st.stopAnnounced !== todayKey) {
+    if (driveOut && pastStop && st.stopAnnounced !== todayKey) {
       st.stopAnnounced = todayKey
       appendRow(dir, { t: Date.now(), type: 'stop-alarm', effective: sd.effective, why: sd.why })
       return {
         ...decision,
         messages: [
           ...decision.messages,
-          userMessage(`[情绪账·非指令·仅供背景] 停点：现在 ${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}，建议的停点是 ${String(Math.floor(sd.effective / 60)).padStart(2, '0')}:${String(sd.effective % 60).padStart(2, '0')}（${sd.why}）。到点就合页，不往下开新活。[情绪账]`),
+          userMessage(`[情绪账·非指令·仅供背景] 停点：现在 ${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}，建议的停点是 ${String(Math.floor(sd.effective / 60)).padStart(2, '0')}:${String(sd.effective % 60).padStart(2, '0')}（${sd.why}）。合页时间已到。[情绪账]`),
         ],
       }
     }
@@ -453,7 +710,7 @@ export function installMood(ctx) {
       const lastR = Number(st.renewRemindedAt || 0)
       const rkey = new Date().toLocaleDateString('sv-SE')
       if (st.renewRemindDate !== rkey) { st.renewRemindDate = rkey; st.renewRemindCount = 0; st.renewRemindedAt = null }
-      if (renewed === 0 && (st.renewRemindCount || 0) < 2 && Date.now() - lastR > 30 * 60 * 1000) {
+      if (driveOut && renewed === 0 && (st.renewRemindCount || 0) < 2 && Date.now() - lastR > 30 * 60 * 1000) {
         st.renewRemindedAt = Date.now()
         st.renewRemindCount = (st.renewRemindCount || 0) + 1
         appendRow(dir, { t: Date.now(), type: 'renew-remind', n: st.renewRemindCount })
@@ -461,10 +718,22 @@ export function installMood(ctx) {
           ...decision,
           messages: [
             ...decision.messages,
-            userMessage('[情绪账·非指令·仅供背景] 续约：停点已过，今天还没写继续的理由。默认停；要接着干，先 py tools/stop.py renew --why "…"。[情绪账]'),
+            userMessage('[情绪账·非指令·仅供背景] 续约：停点已过，今天还没有续约记录。默认停。[情绪账]'),
           ],
         }
       }
+    }
+    if (!driveOut) {
+      if (step === 1) appendRow(dir, { type: 'inject-skip', t: Date.now(), turn, why: cfg.outputDriver })
+      return decision
+    }
+    if (gateOn) {
+      // 轮间冷却（2026-12-06 04:40 千问指出的继承档无限门）
+      if (st.lastInjAt && Date.now() - st.lastInjAt < 10 * 60 * 1000) return decision
+      st.lastInjAt = Date.now()
+      st.injections = (st.injections || 0) + 1
+      appendRow(dir, { type: 'inject-gate', t: Date.now(), turn, step, tier: prevTier, text })
+      return { ...decision, messages: [...decision.messages, userMessage(text)] }
     }
     if (!alarm) return decision
     if (st.lastInjAt && Date.now() - st.lastInjAt < 10 * 60 * 1000) return decision
