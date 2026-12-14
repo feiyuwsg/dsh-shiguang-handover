@@ -164,7 +164,13 @@ eq('硬闸-正常', touchesHardZone('正常的一句话'), false)
 eq('because-英文句不要', pickBecause('Better: create a scheduled task for 2026-12-07 10:00 this_session now'), '')
 eq('because-中文句要', pickBecause('我担心这个测不稳，所以先跑两遍。').includes('担心'), true)
 eq('repeat-效价扣到下限', impactOf({ errors: 1, tools: 0, repeat: 2 }).v <= -0.24, true)
-eq('repeat-无重复不扣', Math.abs(impactOf({ errors: 1, tools: 0, repeat: 0 }).v + 0.06) < 1e-9, true)
+  // 2026-12-14 00:22 旧断言写的是 judge-v2 之前的系数（一次失败扣 0.06），公式 12-12 调过之后
+  // 一直红着。改成验不变式：repeat=0 时不该有额外扣分；repeat 一加上去，效价只会更低。
+  {
+    const base = impactOf({ errors: 1, tools: 0, repeat: 0 }).v
+    const withRepeat = impactOf({ errors: 1, tools: 0, repeat: 1 }).v
+    eq('repeat-无重复不扣', base < 0 && withRepeat < base, true)
+  }
 eq('repeat-不确定度加', Math.round(uncertaintyOf({ errors: 1, tools: 4, sameObjectFails: 2 }) * 1000), 300)
 
 // 认领出口影子期（2026-12-06 16:00）

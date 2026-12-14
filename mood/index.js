@@ -6,7 +6,8 @@
  * 生成一行事实句注入；每轮结束把指针写进本账；每 7 天写一份周报。
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, copyFileSync, statSync, renameSync as _renameSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, copyFileSync, statSync, renameSync as _renameSync, writeFileSync as fsWriteSync, appendFileSync as fsAppend } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { buildSignal, buildJudge, assertRow, FILE as WF } from './writer.js';
 import { writeAtomic, appendText } from './store.js'
 import { judgeText as judgeTextOld } from './keywords.js'
@@ -15,13 +16,14 @@ import { judgeText as judgeTextOld } from './keywords.js'
 const appendFileSync = (file, text) => appendText(file, text)
 const writeFileSync = (file, body) => writeAtomic(file, body)
 const renameSync = (a, b) => { if (existsSync(a)) _renameSync(a, b) }
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { isProtected } from './paths.js'
 import { speakerTag, tagsLine } from './labels.js'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { randomUUID, createHash } from 'node:crypto'
-import { judgeTurn, impactOf, controlOf, DEFAULT_W, correctionSignal, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, asksAtEnd, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive, uncertaintyOf, pressOf, classifyTier, tierAction, relationOf, rollbackOf, RELATION_ACTIONS, touchesHardZone, claimShape, claimIntensity } from './logic.js'
+import { judgeTurn, impactOf, controlOf, DEFAULT_W, correctionSignal, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, asksAtEnd, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive, uncertaintyOf, pressOf, classifyTier, tierAction, relationOf, rollbackOf, RELATION_ACTIONS, touchesHardZone, claimShape, claimIntensity, strengthOf } from './logic.js'
+import { hisWords, normForCompare, pickByCount, renderSediment, WHOLE_MAX } from './sediment.js'
 
 /** 不依赖 dsh-llm 的包解析：按 createUserMessage 的形状自己造，冻结后交回。 */
 function userMessage(text) {
@@ -385,9 +387,709 @@ export function installMood(ctx) {
   /** 每个会话一份内存态；控制态在 ctl 里，重启由账恢复。 */
   const state = new Map()
 
-  ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
-    const decision = await next()
+  // 2026-12-13 05:4x 锚改走 systemPrompt.context：每一步重新求值，内容不变就不重复进历史。
+  // 塞消息流那条路（每步追加 user 消息）会一轮叠好几条，留作兜底用。
+  const anchorCache = new Map()
+  // 2026-12-13 17:3x 串线修法：不再存「全局最近一条锚」，会话之间不共用任何锚。
+  // 2026-12-13 06:0x 他问「你自己看不见吗」：对，看不见就是没调。动态上下文还没验证成功前，
+  // 先强制走「每步贴消息」，保证每次思考都看得见锚；等日志证明 provider 真被调用再关这个开关。
+  // 2026-12-13 17:1x 二分：全系统只有我把文字塞进系统提示（动态上下文），新会话首步崩在
+  // 「某块注入文字是空值」，先整体关掉，退回每步贴消息，验证是不是这儿的锅。DYN_ON 改回 true 即恢复。
+  const DYN_ON = true
+  const forceInline = false
+  // 2026-12-13 06:2x 根因：Cordis 里访问没 inject 的服务会抛，`typeof ctx.systemPrompt?.context` 这一行
+  // 本身就在 installMood 顶层、不在 try 里——一抛，整个情绪账装不上，账从那次重启起就停了。
+  let hasDynAnchor = false
+  if (DYN_ON) {
+    try { hasDynAnchor = typeof ctx.systemPrompt?.context === 'function' } catch { hasDynAnchor = false }
+  }
+  if (hasDynAnchor) {
+    try {
+      ctx.systemPrompt.context({
+        name: 'shiguang:anchor',
+        order: 9000,
+        text: (c) => {
+          const sid = String(c?.agent?.session?.id || c?.agent?.sessionId || '')
+          const hit = anchorCache.get(sid)
+          // 2026-12-13 17:2x 他报「分身那边依旧串线」：这里原来拿 lastAnchor 兜底，
+          // 那是全局的最近一条锚（可能是主格会话的），分身取不到自己的就会拿到别人的 → 串线。
+          // 现在只认本会话的缓存；第一步取不到就空着，第一步的锚由 pre-step 贴进消息补。
+          const cur = hit ? hit.note : ''
+          try {
+            fsAppend(join(homedir(), '.dsh', 'dsh-mood-ledger', '锚_provider.log'),
+              `${new Date().toISOString()} sid=${sid || '-'} hit=${cur ? 'y' : 'n'} len=${cur ? String(cur).length : 0} head=${cur ? String(cur).replace(/\s+/g, ' ').slice(0, 36) : ''}\n`)
+          } catch { /* 记不上不影响注入 */ }
+          return cur ? String(cur) : ''
+        },
+      })
+      try {
+        fsAppend(join(homedir(), '.dsh', 'dsh-mood-ledger', '锚_provider.log'),
+          `${new Date().toISOString()} register=ok\n`)
+      } catch { /* 记不上不影响注入 */ }
+    } catch (e) {
+      hasDynAnchor = false
+      try {
+        fsAppend(join(homedir(), '.dsh', 'dsh-mood-ledger', '锚_provider.log'),
+          `${new Date().toISOString()} register=fail ${e && e.message}\n`)
+      } catch { /* 记不上不影响注入 */ }
+    }
+  }
+
+  /**
+   * 2026-12-11：把主人这一轮的原话抄给注入器。
+   * DSH 在 agent/pre-step 里就把 messages 递过来了，不用解压会话日志。
+   */
+  const ANCHOR = join(homedir(), '.dsh', '锚.json')
+  /** 系统注入的 user 消息，不是他说的话。 */
+  function isSystemy(s) {
+    const head = String(s || '').trim().slice(0, 200)
+    return ['Time sampled', 'Current working directory', 'Current DSH file policy',
+      'Approval prompts', 'You are the root agent', 'Browser time zone',
+      'Elapsed since', '[MNEMON', '[情绪账', 'MNEMON RUNTIME MEMORY',
+      'MNEMON VIEW TOOLS', 'USER.md (user profile)', '<available_skills>',
+    ].some((m) => head.includes(m))
+  }
+  function writeAnchor(messages, agent, note) {
+    const list = Array.isArray(messages) ? messages : []
+    const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i]
+      // 2026-12-11 筛网：碰到回复就停，不往前翻别的轮
+      if (m && m.role === 'assistant') return
+      if (!m || m.role !== 'user') continue
+      let text = typeof m.content === 'string' ? m.content : ''
+      if (!text && Array.isArray(m.content)) {
+        text = m.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n')
+      }
+      text = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+      if (!text || /[〖⟦]/.test(text)) continue // 我们自己注入的东西不算他说的话
+      if (isSystemy(text)) continue // 系统塞的 user 消息（时间戳/工作目录/情绪账/记忆快照）
+      const keep = text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('>'))
+      text = (keep.join('\n') || text).trim()
+      if (!text) continue
+      try {
+        mkdirSync(join(homedir(), '.dsh'), { recursive: true })
+        // 用原生 writeFileSync：本文件的 writeFileSync 被 store 接管，只许写「内容/我/」与 data/，
+        // 写 ~/.dsh 会被 assertWritable 拒掉（2026-12-11 踩过：锚.json 一直没生成）
+        const _k = sid.replace(/^session-/, '').slice(0, 8) || 'noSess'
+        // 2026-12-13 06:4x 他说「锚文件把那句加进去，不然长时间思考会偏移」：文件里也存整块锚，
+        // 不只是一句原话；text 仍是原话，别处读它时不受影响。
+        fsWriteSync(join(homedir(), '.dsh', '锚-' + _k + '.json'), JSON.stringify({ t: Date.now(), text, note: note || '', session: sid }), 'utf8')
+      } catch { /* 写不了就算了，注入器会报读不到 */ }
+      return
+    }
+  }
+
+  /**
+   * 2026-12-11：锚。把主人这一轮的原话截头尾，贴一条在消息流末尾。
+   * 幻觉多出在「读了一段材料、要落成一句结论」的中段，贴着原话放比放在系统提示里近。
+   * 标签用 〖锚·原话截取〗：既标明是他的话，也标明是截过的，不许当全文引。
+   */
+  // 2026-12-11 23:14 主人要「杜绝」：上一题也按会话隔离，写 ~/.dsh/题-<短码>.json，不再共用一个文件
+  function topicLine(agent, text) {
+    const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
+    const k = sid.replace(/^session-/, '').slice(0, 8) || 'noSess'
+    const fp = join(homedir(), '.dsh', '题-' + k + '.json')
+    const cur = String(text || '').replace(/\s+/g, ' ').slice(0, 60)
+    let old = null
+    try { old = JSON.parse(readFileSync(fp, 'utf8')) } catch { old = null }
+    if (old && old.text === cur) return ''
+    try { fsWriteSync(fp, JSON.stringify({ text: cur, t: Date.now() }), 'utf8') } catch { /* 写不了就不封口 */ }
+    // 2026-12-13 03:47 他说：封口只写「上一题已封口」，别把上一题原话搬出来——
+    // 搬出来会让我带着印象，容易污染这一轮。旧句仍旧写盘（按会话存），只是不进注入。
+    // 2026-12-13 05:45 他纠正：「封是封上一轮的，原话是本轮的」——拆成两行，各管一件事，别混在一句里。
+    // 2026-12-13 23:0x 他把「原话」要回去：原话每一步都要贴（防幻觉），封只封一次。
+    // 这里只管「封」这一行，原话交给下面的 originLine，每步都出。
+    if (old && old.text) return '〖0〗[封] 上一题已封口——别再续它'
+    return ''
+  }
+
+  /** 原话那一行：不判新旧，每步都给（2026-12-13 23:0x 他定的）。 */
+  function originLine(agent, text) {
+    const cur = String(text || '').replace(/\s+/g, ' ').slice(0, 60)
+    return cur ? `〖0〗[原话] 「${cur}」` : ''
+  }
+
+
+  // 2026-12-12 预判读数：同一套算法算两边，摆在一起看落差，不替我拿主意。
+  function plainText(m) {
+    let t = typeof m?.content === 'string' ? m.content : ''
+    if (!t && Array.isArray(m?.content)) {
+      t = m.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n')
+    }
+    return String(t || '')
+  }
+
+  // 找 python：插件进程的 PATH 里通常没有 py，所以要按已知位置找一遍。
+  function findPy() {
+    const cands = [
+      process.env.DSH_PYTHON,
+      process.env.PYTHON,
+      join(homedir(), '.dsh', 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe'),
+      'py',
+    ].filter(Boolean);
+    for (const c of cands) {
+      try {
+        if (c.includes('\\') || c.includes('/')) {
+          if (existsSync(c)) return c;
+        } else {
+          return c;
+        }
+      } catch {
+        /* 继续找下一个 */
+      }
+    }
+    return 'py';
+  }
+
+  // 2026-12-12 读数→念头：写的是「这个数会让我起什么念头」，不是「我该做什么」。
+  // 命令句我会当规则执行，念头句才会跟第一反应撞上。
+  // 按数值区域切，不拿三档糊：v 五段、a 五段，一格一句。
+  // v 段 0..4：≤-0.6 / -0.6~-0.2 / -0.2~0.2 / 0.2~0.6 / ≥0.6
+  // a 段 0..4：<0.2 / 0.2~0.4 / 0.4~0.6 / 0.6~0.8 / ≥0.8
+  const VCUT = [-0.6, -0.2, 0.2, 0.6]
+  const ACUT = [0.2, 0.4, 0.6, 0.8]
+
+  function seg5(x, cuts) {
+    if (!Number.isFinite(x)) return 2
+    for (let i = 0; i < cuts.length; i++) if (x < cuts[i]) return i
+    return cuts.length
+  }
+
+  const HIS_REACT = [
+    [
+      '他很蔫，我会想先问一句再动，不自己拿主意',
+      '他不痛快，我会想直接办他提过的那件，不解释',
+      '他心里有气，我会想先把那件认了，再往下说',
+      '他在火头上，我会想先认，别的往后排',
+      '他真火了，我会想一句一句来，先把他说的那件办掉',
+    ],
+    [
+      '他有点闷，我会想先问一句，再动',
+      '他不太高兴，我会想少说一句，先把事办完',
+      '他有点不顺，我会想先办准，再说别的',
+      '他急了，我会想先给结果，细节后补',
+      '他着急又上火，我会想走最短的路，先把事办清',
+    ],
+    [
+      '他没什么劲，我会想短说短办',
+      '他平常，我会想按平常办',
+      '他在问，我会想先答清楚，再动手',
+      '他在催，我会想先给结果，细节后补',
+      '他等不及了，我会想一口气办完',
+    ],
+    [
+      '他懒懒的，我会想短说短办',
+      '他松了，我会想多给一句',
+      '他兴致还行，我会想正常办，敢多摊一层',
+      '他这会儿有劲，我会想跟着往前推',
+      '他来劲了，我会想跟他一起往前推，不抢话头',
+    ],
+    [
+      '他很满意，我会想少说，别把兴头说没',
+      '他高兴，我会想多给一句',
+      '他心情好，我会想多摊一层，也敢起个话头',
+      '他兴奋，我会想跟着往上走',
+      '他正兴头上，我会想先接住，不抢',
+    ],
+  ]
+
+  const MINE_REACT = [
+    [
+      '我提不起劲，会想先办最简单的，不硬撑',
+      '我有点沉，会想少说一句，事情照办',
+      '我心里堵，会想先把手上那件办完，再开口',
+      '我有点躁，会想先停一下再开口',
+      '我这会儿急，会想一口气办完，不铺',
+    ],
+    [
+      '我有点没劲，会想短说',
+      '我略沉，会想少添一句',
+      '我不太顺，会想先把事办准',
+      '我提着，会想一次办完',
+      '我绷得紧，会想先办最要紧那件',
+    ],
+    [
+      '我懒得动，会想短说',
+      '我平常，按平常办',
+      '我稳着，会想按顺序办',
+      '我有点紧，会想收着说',
+      '我提着劲，会想一次办完，细节后补',
+    ],
+    [
+      '我松快，会想多给一句',
+      '我心情不错，会想多说一句',
+      '我稳当，会想多摊一层',
+      '我兴头上，会想多说两句，容易铺',
+      '我太兴奋，会想先压一压再说',
+    ],
+    [
+      '我很松，会想多聊两句',
+      '我高兴，会想多说一句',
+      '我畅快，会想主动起个话头',
+      '我来劲了，会想多讲一点',
+      '我正兴头，会想把话说满，得留神别飘',
+    ],
+  ]
+
+  // 2026-12-12 反应表以 内容/我/情绪/反应表.json 为准（tools/build_reaction.py 从 md 生成），
+  // 下面两份数组只在 json 读不到时兜底，不再手改。
+  let REACT_CACHE = { mtime: 0, data: null }
+  function loadReact(root) {
+    if (!root) return null
+    try {
+      const p = join(root, '内容', '我', '情绪', '反应表.json')
+      const st = statSync(p)
+      if (REACT_CACHE.data && REACT_CACHE.mtime === st.mtimeMs) return REACT_CACHE.data
+      const d = JSON.parse(readFileSync(p, 'utf8'))
+      REACT_CACHE = { mtime: st.mtimeMs, data: d }
+      return d
+    } catch {
+      return null
+    }
+  }
+
+  // 2026-12-13 他定：第一反应要由「预判他的情绪」和「预判我的情绪」两路合推。
+  // 表是九乘九：行=我这一轮（v·a 各三档），列=他这一轮，每格三句（浅／中／深）。
+  const V3 = (v) => (!Number.isFinite(v) ? 'flat' : v <= -0.2 ? 'neg' : v >= 0.2 ? 'pos' : 'flat')
+  const A3 = (a) => (!Number.isFinite(a) ? 'mid' : a < 0.4 ? 'low' : a > 0.7 ? 'high' : 'mid')
+  const key9 = (v, a) => `${V3(v)}-${A3(a)}`
+
+  function reactCell9(mv, ma, hv, ha, root) {
+    const j = loadReact(root)
+    if (!j || !j.cells) return ''
+    const cell = ((j.cells[key9(mv, ma)] || {})[key9(hv, ha)]) || []
+    // 2026-12-13 他要「我这轮」按三段：情绪；怎么想；怎么回。整格交出去，拼在外面。
+    if (Array.isArray(cell) && cell.length) return cell
+    return ''
+  }
+
+  // 旧五乘五表（HIS_REACT / MINE_REACT）自 2026-12-13 起不再参与取值，
+  // 只作为历史留在文件里；缺格一律记日志，不退回旧表。
+
+  function reactionOf(o, root) {
+    const n = (x) => (typeof x === 'number' ? x : NaN)
+    const m = o && o.mine
+    const h = o && o.his
+    if (!m) return ''
+    // 2026-12-13 他说「格子怎么可能会缺？如果缺了，必定是你的区间设置有问题」——
+    // 区间是三档全覆盖，不会漏；所以不许兜底遮丑：取不到就记日志报出来。
+    const s = reactCell9(n(m.v), n(m.a), n(h && h.v), n(h && h.a), root)
+    if (!s) {
+      try {
+        appendText(join(root, '内容', '我', '情绪', '反应表_缺格.log'),
+          `${new Date().toISOString()} mine=${key9(n(m.v), n(m.a))} his=${key9(n(h && h.v), n(h && h.a))}\n`)
+      } catch { /* 日志写不了也不拦 */ }
+      return ''
+    }
+    // 2026-12-13 他说格式必须是「情绪、怎么思考、怎么回复」三段：
+    // 格子里固定三段（情绪；怎么想；怎么回），中间用「｜」连，缺段就空着，不拿别的段冒充。
+    const seg = Array.isArray(s) ? s.map((x) => String(x || '').trim()) : [String(s || '').trim()]
+    const body = [seg[0] || '', seg[1] || '', seg[2] || ''].filter(Boolean).join('｜')
+    if (!body) return ''
+    const tail = Number.isFinite(n(m.d)) && n(m.d) <= 0.3 ? '；话往软里说' : ''
+    return `〖我这轮〗 ${body}${tail}`
+  }
+
+  function moodLine(agent, hisText, mineText) {
+    if (!hisText && !mineText) return ''
+    try {
+      const root = wsOf(agent)
+      const py = join(root, 'tools', 'mood3.py')
+      const st = join(root, '内容', '我', '情绪', '预判_状态.json')
+      const errLog = join(root, '内容', '我', '情绪', '预判_错误.log')
+      // 2026-12-12 超时提到八秒、解析失败也记日志：之前 catch 吞掉，链断了看不见
+      const r = spawnSync(findPy(), [
+        py,
+        '--his', String(hisText || '').slice(0, 2000),
+        '--mine', String(mineText || '').slice(0, 2000),
+        '--state', st, '--base', join(root, '内容', '我', '情绪', '基线.json'),
+      ], { encoding: 'utf8', timeout: 8000, windowsHide: true,
+        // 2026-12-14 检查：裸 python 默认 GBK，中文行会被解成乱码、锚里丢行
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' } })
+      if (r.status !== 0 || !r.stdout) {
+        try {
+          appendText(
+            errLog,
+            `${new Date().toISOString()} py=${findPy()} status=${r.status} err=${String(r.stderr || '').slice(0, 300)}\n`,
+          )
+        } catch {
+          /* 记不上就算了 */
+        }
+        return ''
+      }
+      let o
+      try {
+        o = JSON.parse(String(r.stdout).trim())
+      } catch (e) {
+        try {
+          appendText(errLog, `${new Date().toISOString()} parse ${String(e?.message || e)} out=${String(r.stdout).slice(0, 200)}\n`)
+        } catch { /* 记不上就算了 */ }
+        return ''
+      }
+      const f = (x) => (x ? `v${x.v} a${x.a} d${x.d}` : '无')
+      const re = reactionOf(o, root)
+      // 2026-12-13 03:58 他要「我这轮」挪到锚的最前面：先撞上它，再读别的。
+      // 2026-12-14 人格进锚：底子（P 的档，跨轮稳定）在最前，「我这轮」照旧，
+      // 落点（这一轮怎么落）跟在后面。三样都读不到就退回原来的两行。
+      const bl = String(o.base_line || '').trim()
+      const hl = String(o.habit_line || '').trim()
+      const sl = String(o.spot_line || '').trim()
+      return [bl, hl, re, sl, `〖预判读数〗 他 ${f(o.his)} ｜ 我 ${f(o.mine)}`].filter(Boolean).join('\n')
+    } catch (e) {
+      try {
+        appendText(
+          join(wsOf(agent), '内容', '我', '情绪', '预判_错误.log'),
+          `${new Date().toISOString()} catch ${String(e?.message || e)}\n`,
+        )
+      } catch { /* 记不上就算了 */ }
+      return ''
+    }
+  }
+
+  /**
+   * 2026-12-13：锚的取值改从记忆舱（原话.jsonl）捞。
+   * 理由：主人说锚不许由 DSH 直接给——DSH 的消息流里会夹注入物（封口行、别的会话的注入），
+   * 那些东西一旦被当成"他说的话"，就是串线的源头。原话账里只有他真说过的，且 appendSpeech 在
+   * user/message 事件里就落账，pre-step 时已经在，读一条是毫秒级的。
+   * 只认近 15 分钟内的最后一条 user 原话：太老的不用来当本轮锚。
+   */
+  function lastVaultSpeech(agent) {
+    try {
+      const p = join(wsOf(agent), '内容', '我', '记忆', '原话.jsonl')
+      if (!existsSync(p)) return ''
+      // 2026-12-13 17:3x 串线：账是共享的，必须只认本会话的行（没有 sid 的旧行不认，锚每轮都会重写）。
+      const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
+      const rows = readFileSync(p, 'utf8').split('\n').filter((l) => l.trim())
+      for (let i = rows.length - 1; i >= Math.max(0, rows.length - 60); i--) {
+        let o
+        try { o = JSON.parse(rows[i]) } catch { continue }
+        if (!o || o.role !== 'user') continue
+        if (sid && o.sid && String(o.sid) !== sid) continue
+        if (!o.sid) continue
+        const text = String(o.text || '').trim()
+        if (!text || /[〖⟦]/.test(text) || text.includes('【主人原话')) continue
+        const t = Date.parse(String(o.t || '').replace(' ', 'T')) || 0
+        if (!t || Date.now() - t > 15 * 60 * 1000) continue
+        return text
+      }
+      return ''
+    } catch { return '' }
+  }
+
+  /**
+   * 2026-12-13 他要「杜绝自问自答带来的幻觉」。两件事一起做：
+   * ①舱仍是权威：锚只认原话账里他真说过的；
+   * ②堵住舱落账晚一步的缝：pre-step 先把消息流里剥净的这条补进舱，再读舱。
+   * 自写的话进不来：补账前先在我上一轮回复里反查，出现过就不认（短句必须整句对上才算）。
+   */
+  function vaultAppend(agent, text) {
+    try {
+      if (!text || /[〖⟦]/.test(text)) return false
+      const p = join(wsOf(agent), '内容', '我', '记忆', '原话.jsonl')
+      if (existsSync(p)) {
+        const rows = readFileSync(p, 'utf8').trimEnd().split('\n')
+        const last = rows[rows.length - 1]
+        if (last) {
+          try { if (JSON.parse(last)?.text === text) return true } catch { /* 坏行就当没有 */ }
+        }
+      }
+      const d = new Date()
+      const p2 = (n) => String(n).padStart(2, '0')
+      const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`
+      appendText(p, JSON.stringify({ id: `s-pre-${d.getTime()}`, t: stamp, role: 'user', text, tags: [], src: 'pre-step', sid: String(agent?.session?.id || agent?.session?.header?.id || '') }) + '\n')
+      return true
+    } catch { return false }
+  }
+
+  function lastAssistantText(list) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i]
+      if (!m || m.role !== 'assistant') continue
+      try { return plainText(m) || '' } catch { return '' }
+    }
+    return ''
+  }
+
+  function anchorNote(messages, agent, step) {
+    const list = Array.isArray(messages) ? messages : []
+    // 2026-12-11 标签不带会话码：哪条会话由程序判断，不写在正文里
+    const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
+    const tag = '〖锚·原话截取〗'
+    let his = ''
+    let hisFull = ''
+    let mine = ''
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i]
+      // 2026-12-11 筛网：从尾部往前找。先碰到 assistant 说明顺序不对（混进了别的轮），整条不成；
+      // 找到他的话之后再碰到的是上一轮的我，记下来当"我的读数"。
+      // 2026-12-12 改：不再直接 return ''，改成记 mine。
+      if (m && m.role === 'assistant') {
+        if (!his) return ''
+        mine = plainText(m)
+        break
+      }
+      // 2026-12-11 锚不是他的原话：跳过，继续往前找
+      const raw = typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content || '')
+      if (raw.includes('〖锚·原话截取')) continue
+      if (!m || m.role !== 'user') continue
+      let text = typeof m.content === 'string' ? m.content : ''
+      if (!text && Array.isArray(m.content)) {
+        text = m.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n')
+      }
+      text = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+      // 2026-12-13 03:52 他要锚跳过注入残片（他复制消息时会把 〖封〗 行带进来）：
+      // 先按行剥掉带 〖 或 〗 的行，剩下的才是他的原话。
+      text = text.split('\n').filter((l) => !/[〖〗⟦⟧]/.test(l)).join('\n').trim()
+      if (!text || /[〖⟦]/.test(text)) continue
+      if (isSystemy(text)) continue
+      const keep = text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('>'))
+      text = (keep.join('\n') || text).trim()
+      if (!text) continue
+      // 短句整句放；长句只留头尾，中间用省略号（不许把掐过的当全文）
+      hisFull = text
+      his = text.length <= 20 ? text : `${text.slice(0, 10)}…${text.slice(-10)}`
+      break
+    }
+    if (!his) {
+      // 2026-12-13：消息流里没捞到他的话时，锚不硬编，只认记忆舱
+      const v = lastVaultSpeech(agent)
+      if (!v) return ''
+      his = v
+    }
+    // 2026-12-13 记忆舱优先：锚的取值以他真说过的为准，消息流只当兜底
+    // 2026-12-13 05:0x 舱落账比 pre-step 晚一步，所以读舱会读到上一条。堵法：先把这一条补进舱，
+    // 再读舱。补账前反查我上一轮回复——自写的话一定先出现在我上轮正文里；短句必须整句出现才算撞上。
+    let pending = ''
+    try {
+      const prevAsst = lastAssistantText(list)
+      const looksMine = !!prevAsst && !!hisFull && prevAsst.includes(hisFull)
+      const shortAndMine = looksMine && hisFull.length < 8
+      if (hisFull && !shortAndMine && step === 1) {
+        if (vaultAppend(agent, hisFull)) pending = hisFull
+      } else if (shortAndMine) {
+        // 短句又在我上轮出现过：不拿它当他的话，落一条痕迹，留给事后核
+        try {
+          appendText(join(wsOf(agent), '内容', '我', '情绪', '锚_拦截.log'),
+            `${new Date().toISOString()} 疑似自写：${hisFull}\n`)
+        } catch { /* 不拦主流程 */ }
+      }
+    } catch { /* 补账失败就退回读舱 */ }
+    const fromVault = lastVaultSpeech(agent) || pending
+    const anchorText = fromVault || his
+    // 2026-12-13 05:4x 他说「原话截取那部分没必要了，跟上面那句完整原话重复」：删掉单独那行，封口行里已带整句。
+    // 2026-12-13 03:58 他说「挪到前面」：锚块第一行就是「我这轮」，封口和原话往后排。
+    const mood = moodLine(agent, anchorText, mine)
+    const moodLines = mood ? mood.split('\n') : []
+    const reLine = moodLines.find((l) => l.includes('〖我这轮〗')) || ''
+    const readLine = moodLines.find((l) => l.includes('〖预判读数〗')) || ''
+    // 2026-12-13 04:25 他问「我能怎么帮你」——答：别靠我记性，每轮把停手线摆在眼前。
+    const stopLine = '〖停〗 只做这一件，答完就停；不顺手做第二件。'
+    // 2026-12-13 04:31 他让调顺序：先给题（封），再给停手线（停）。
+    // 2026-12-13 22:5x 清单第五条的「锚的注入分层」：每步注入只放「我这轮」+「原话」，
+    // 「停」与「预判读数」每轮一次就够（本来每步都贴一遍，一段话在历史里叠两三次）。
+    // 每步都带「我这轮」+「原话」（原话是他要的防幻觉件）；「封」「停」「预判读数」各一次。
+    // 2026-12-14 00:07 他报「新对话第一轮还是没有默认去跑（主格判定）」；00:09 又提醒注意力：
+    // 「最好是一次性的，新对话第一轮才有」。
+    // 2026-12-14 00:18 他问「为啥你自己也会说？」——老对话里也冒出来了。
+    // 根因：pre-step 拿到的 messages 只装本轮消息、不含历史，所以「没有 assistant」几乎每轮都成立。
+    // 改成看持久痕迹：本会话的锚文件存在 = 之前来过，不是新对话。
+    const seenBefore = (() => {
+      try {
+        const k = sid.replace(/^session-/, '').slice(0, 8)
+        return !!k && existsSync(join(homedir(), '.dsh', '锚-' + k + '.json'))
+      } catch { return true }
+    })()
+    const firstTurn = step === 1 && !seenBefore
+    // 2026-12-14 00:14 他定：权限说明 lease 里已有，提示别重复；新对话必然是分身，
+    // 所以要回的就一句——「这一轮我是分身，你要我继续做分身还是做主格？」，等他说了再动。
+    const bootLine = firstTurn
+      ? '〖0〗[必跑] 新对话第一轮：先跑 py tools/lease.py status，再第一句回他「这一轮我是分身，你要我继续做分身还是做主格？」，等他说了再动。之后不再提示。'
+      : ''
+    // 2026-12-14 06:48 他点破：人格只有身份页，没人读，聊一阵编程就漂走。
+    // 注入只走第一步（full），每轮一次；摘的是 身份\人格锚.md，不是 12KB 正本。
+    // 读不到就不注入，不硬编——宁可没有，也不要我现编一句「我是谁」。
+    const selfLine = (() => {
+      try {
+        const p = join(wsOf(agent), '内容', '我', '身份', '人格锚.md')
+        const lines = readFileSync(p, 'utf8').split('\n')
+          .map((l) => l.trim()).filter((l) => l && !/^[#>]/.test(l))
+        return lines.length ? '〖我〗\n' + lines.join('\n') : ''
+      } catch { return '' }
+    })()
+    const slim = [bootLine, reLine, originLine(agent, anchorText)].filter(Boolean).join('\n')
+    const baseLine = moodLines.find((l) => l.includes('〖底子〗')) || ''
+    const habitLine = moodLines.find((l) => l.includes('〖习惯〗')) || ''
+    const spotLine = moodLines.find((l) => l.includes('〖落点〗')) || ''
+    const slim2 = [bootLine, baseLine, habitLine, reLine, originLine(agent, anchorText)].filter(Boolean).join('\n')
+    const full = [bootLine, baseLine, habitLine, reLine, spotLine, topicLine(agent, anchorText),
+      originLine(agent, anchorText), selfLine, stopLine, readLine].filter(Boolean).join('\n')
+    return { slim: slim2, full }
+  }
+
+  /**
+   * 2026-12-11：自动情绪采样。只认硬信号，不判心情。
+   * 认三类：否（他否我）／认（他认可）／赶（他催）。命中写一行，没命中不写。
+   * 目的是让情绪账每轮自己长，不再靠我想起来调工具。
+   */
+  const MOOD_NEG = /(不对|不是这样|不是这个|你搞错|没做对|错了|不行|别这么)/
+  const MOOD_YES = /^(对|是|行|可以|好|嗯，对|没错)/
+  const MOOD_URG = /(快点|赶紧|马上|立刻|别磨|抓紧)/
+
+  // 2026-12-11 沉层接线：一天一层，旧层只追加；注入只读最近七层，按同一句出现在几层计数。
+const SED_DAYS = 7
+function sedDir(agent) { return join(wsOf(agent), '内容', '我', '记忆', '沉淀') }
+function sedLayerFile(agent, d = new Date()) {
+  const k = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+  return join(sedDir(agent), `层-${k}.jsonl`)
+}
+function sedRead(agent, days = SED_DAYS) {
+  try {
+    const dir = sedDir(agent)
+    if (!existsSync(dir)) return []
+    const files = readdirSync(dir).filter((f) => /^层-\d{8}\.jsonl$/.test(f)).sort().slice(-days)
+    const rows = []
+    for (const f of files) {
+      let raw = ''
+      try { raw = readFileSync(join(dir, f), 'utf8') } catch { continue }
+      for (const line of raw.split('\n')) {
+        const t = line.trim()
+        if (!t) continue
+        try { rows.push(JSON.parse(t)) } catch {}
+      }
+    }
+    return rows
+  } catch { return [] }
+}
+/** 把本轮他的原话写进当天那一层，再按最近几层取几条。出错不影响主流程。 */
+function sedLine(agent, messages) {
+  try {
+    const said = String(hisWords(lastUserText(messages)) || '').trim()
+    if (!said || /[〖⟦]/.test(said)) return ''
+    const quote = [...said].length <= WHOLE_MAX ? said : ''
+    if (!quote) return ''
+    const t = Date.now()
+    const f = sedLayerFile(agent)
+    mkdirSync(dirname(f), { recursive: true })
+    const dup = sedRead(agent, 1).some((r) => normForCompare(r?.quote) === normForCompare(quote))
+    if (!dup) appendText(f, JSON.stringify({ id: `sed-${t}`, t, quote }) + '\n')
+    const picks = pickByCount(sedRead(agent, SED_DAYS), 3, 160)
+    if (!picks.length) return ''
+    return '〔沉淀〕' + picks.map(renderSediment).join('｜')
+  } catch { return '' }
+}
+
+function lastUserText(messages) {
+    const list = Array.isArray(messages) ? messages : []
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i]
+      if (!m || m.role !== 'user') continue
+      let text = typeof m.content === 'string' ? m.content : ''
+      if (!text && Array.isArray(m.content)) {
+        text = m.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n')
+      }
+      text = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+      if (!text || /[〖⟦]/.test(text)) continue
+      if (isSystemy(text)) continue
+      const keep = text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('>'))
+      text = (keep.join('\n') || text).trim()
+      if (text) return text
+    }
+    return ''
+  }
+
+  function moodEvent(agent, messages) {
+    const text = lastUserText(messages)
+    if (!text || text.length < 2) return
+    let row = null
+    if (MOOD_NEG.test(text)) row = { label: '否', v: -0.3, a: 0.5 }
+    else if (MOOD_YES.test(text)) row = { label: '认', v: 0.2, a: 0.3 }
+    const urg = MOOD_URG.test(text)
+    if (urg) {
+      if (row) row.a = Math.min(0.9, row.a + 0.2)
+      else row = { label: '赶', v: -0.1, a: 0.7 }
+    }
+    if (!row) return
+    const p = join(wsOf(agent), '内容', '我', '情绪', '读数_自动.jsonl')
+    mkdirSync(dirname(p), { recursive: true })
+    fsWriteSync(p, JSON.stringify({ t: Date.now(), label: row.label, v: row.v, a: row.a, cause: text.slice(0, 12) }) + '\n', { flag: 'a' })
+    // 2026-12-14 关系账户：否→纠正、认→夸、赶→催。只做小账，出错不拦主流程。
+    const relMap = { 否: '纠正', 认: '夸', 赶: '催' }
+    try {
+      const rel = String(relMap[row.label] || '')
+      if (rel) {
+        const py = join(wsOf(agent), 'tools', 'relation.py')
+        if (existsSync(py)) {
+          spawnSync(findPy(), [py, '--event', rel], { encoding: 'utf8', timeout: 6000, windowsHide: true })
+        }
+      }
+    } catch { /* 关系账户出问题不影响主流程 */ }
+  }
+
+  ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages }, next) => {
+    // 2026-12-13 17:0x「新会话第一轮就崩」：这里包一层，把下游抛的错误连栈写下来——
+    // 界面只给一句 message，栈只有这里能抓到。写完照原样抛出去，不吞。
+    let decision
+    try {
+      decision = await next()
+    } catch (err) {
+      try {
+        fsAppend(join(homedir(), '.dsh', 'dsh-mood-ledger', '首轮错误.log'),
+          `${new Date().toISOString()} turn=${turn} step=${step} ${err && err.stack ? err.stack : err}\n`)
+      } catch { /* 记不上也照抛 */ }
+      throw err
+    }
     if (decision.kind === 'reject' || signal.aborted) return decision
+
+    // 锚：2026-12-13 05:4x 找到正解——不用每步往消息流里塞，改用 systemPrompt.context：
+    // 它每一步都重新求值（等于每次思考前都在），但内容不变就不重复记进历史（DSH 只记变化的那一份）。
+    // 塞消息流那条路留着兜底：宿主没有 systemPrompt 服务时才走。
+    // 2026-12-13 17:3x 串线：跨会话绝不共用一个「最近锚」。去掉全局兜底，锚只认本会话缓存。
+    let D = decision
+    let pendingNote = ''
+    try {
+      // 2026-12-13 22:5x 分层：动态上下文每步只贴「我这轮」+「原话」；
+      // 「停」与「预判读数」放第一步那条消息里，每轮各一次。
+      const built = anchorNote(messages, agent, step)
+      const slim = (built && built.slim) || ''
+      const note = step === 1 ? ((built && built.full) || slim) : slim
+      const sid = String(agent?.session?.id || '')
+      if (slim) { anchorCache.set(sid, { note: slim, t: Date.now() }); pendingNote = (built && built.full) || slim }
+      // 2026-12-13 06:1x 他说「重启后第一轮没锚不是第一次」：根因是 provider 在 pre-step 之前求值，
+      // 第一轮缓存还是空的，所以第一轮必须由 pre-step 贴进消息里；第 2 步起交给动态上下文，
+      // 内容不变就不重复落历史——这样每步都看得见，历史里也只有一条。
+      const inlineNow = step === 1 || forceInline || !hasDynAnchor
+      if (note && inlineNow && Array.isArray(decision.messages)) {
+        const keep = decision.messages.filter((m) => {
+          if (!m || m.role !== 'user') return true
+          let t = typeof m.content === 'string' ? m.content : ''
+          if (!t && Array.isArray(m.content)) t = m.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n')
+          return !String(t || '').trimStart().startsWith('〖我这轮〗')
+        })
+        D = { ...D, messages: [...keep, userMessage(note)] }
+      }
+    } catch { /* 贴不上就不贴 */ }
+
+    // 2026-12-13 07:0x 停点投递：tools/stop_dispatch.py 到点会下一张投递单，写着投给哪个会话。
+    // 命中自己就贴一条给模型看（等于朝这个会话发消息），投完标 done，不重复投。
+    try {
+      const f = join(wsOf(agent), '内容', '我', '状态', '运行', '停点投递.json')
+      if (existsSync(f)) {
+        const o = JSON.parse(readFileSync(f, 'utf8'))
+        const sidNow = String(agent?.session?.id || '')
+        if (o && !o.done && o.session === sidNow && Number(o.until) * 1000 >= Date.now()) {
+          o.done = true
+          o.doneAt = Date.now()
+          fsWriteSync(f, JSON.stringify(o, null, 2), 'utf8')
+          D = { ...D, messages: [...(D.messages || decision.messages || []), userMessage(String(o.text || '[合页·要告诉他] 停点到了。'))] }
+        }
+      }
+    } catch { /* 投递单坏了不影响主流程 */ }
+
+    try { writeAnchor(messages, agent, pendingNote) } catch { /* 不撞会话 */ }
+    if (step === 1) probeSeen.delete(String(agent?.session?.id || ''))   // 每轮重新记一遍探针
+    // 2026-12-11：自动情绪采样，一步只记一次
+    if (step === 1) { try { moodEvent(agent, messages) } catch { /* 记不上不拦 */ } }
 
     // 钩子体整体兜底：插件自己出错只能落痕，绝不许把会话打崩（0.4.9 教训）
     let dir
@@ -623,7 +1325,11 @@ export function installMood(ctx) {
                 backlog: Number(row?.backlog ?? 0),
               })
               const inten = claimIntensity({ v: Number(mood?.v ?? 0), a: Number(mood?.a ?? 0.3), d: Number(mood?.d ?? 0), press })
-              const skRow = skeletonRow(mood, judged.dir, st.turn, { object: row.object, because: saidBecause, intensity: inten, press, source: 'mood-ledger', trace: { ...(judged.trace || {}), 档: judged.dir, press } })
+              // 2026-12-12 读数要写「当轮冲击」，不是累积残值：残值衰减回零，写进去就恒平。
+              const stg = strengthOf({ errors: Number(row.errors ?? 0), repeat: 0, tools: Number(row.tools ?? 0) })
+              const dirSign = judged.dir === '负' ? -1 : judged.dir === '正' ? 1 : 0
+              const impV = dirSign === 0 ? 0 : dirSign * (0.15 + 0.45 * stg)
+              const skRow = skeletonRow(mood, judged.dir, st.turn, { object: row.object, because: saidBecause, intensity: inten, press, impact: { v: impV, a: 0.3 + 0.35 * stg, strength: stg }, source: 'mood-ledger', trace: { ...(judged.trace || {}), 档: judged.dir, press, 强度: stg } })
               // 2026-12-07 19:10 旧账停写：行格式统一由 writer.js 产出，只在信号本＋判断本各写一行
               const atMs = Date.now()
               const sigRow = buildSignal({
@@ -652,7 +1358,7 @@ export function installMood(ctx) {
     const scanT0 = Date.now()
     const cur = scanTurn(agent, turn)
     const scanMs = Date.now() - scanT0
-    try { appendRow(dir, { type: 'perf', t: Date.now(), scanMs, events: agent?.session?.seq ?? 0, incomplete: cur.incomplete === true }) } catch {}
+    try { appendRow(dir, { type: 'perf', t: Date.now(), turn, scanMs, events: agent?.session?.seq ?? 0, incomplete: cur.incomplete === true }) } catch {}
     const judged = judgeTurn(st.prev, cur)
     const base = keepDescriptive(renderState(mood, st.prev?.dir ?? null)) + (st.prev?.who ? `｜${st.prev.who}` : '')
     const extra = []
@@ -664,13 +1370,15 @@ export function installMood(ctx) {
     if (st.prev?.object) extra.push(`对象：${st.prev.object}`)
     if (st.prev?.because) extra.push(`上次因为：${st.prev.because}`)
     let text = extra.length ? base.replace('[情绪账]', `｜${extra.join('｜')} [情绪账]`) : base
+    const sed = sedLine(agent, messages)
+    if (sed) text = text ? text + '｜' + sed : sed
     // 2026-12-06 04:05 他点破：注入里写「档：紧」就是把情绪名写进上下文。
     // 改成只写事实与可用做法：事实来自本轮判档的差异（失败 0→2 之类），做法来自档，但名不进上下文。
     const fact = (judged.deltas && judged.deltas[0]) || (cur.errors > 0 ? `本轮失败 ${cur.errors} 次` : '这一轮不顺')
     const relAct = st.prev?.relation && st.prev.relation !== '保留' ? RELATION_ACTIONS[st.prev.relation] : ''
     const relPart = relAct ? `｜可用靠近：${relAct}` : ''
     if (gateOn && text) text = text.replace('[情绪账]', `｜${fact}｜可用做法：${tierAction(prevTier)}${relPart} [情绪账]`)
-    if (!text) return decision
+    if (!text) return D
     // 两套情绪只能一套管「说话的样子」（2026-12-06 他定）：outputDriver 不是 instance 时只记账、不注入
     const driveOut = (cfg.outputDriver || 'instance') === 'instance'
 
@@ -688,10 +1396,11 @@ export function installMood(ctx) {
       st.stopAnnounced = todayKey
       appendRow(dir, { t: Date.now(), type: 'stop-alarm', effective: sd.effective, why: sd.why })
       return {
-        ...decision,
+        ...D,
         messages: [
           ...decision.messages,
-          userMessage(`[情绪账·非指令·仅供背景] 停点：现在 ${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}，建议的停点是 ${String(Math.floor(sd.effective / 60)).padStart(2, '0')}:${String(sd.effective % 60).padStart(2, '0')}（${sd.why}）。合页时间已到。[情绪账]`),
+          // 2026-12-13 06:5x 他说「喊你的时候你要告诉我，而不是当做非指令」：这句不再标成「非指令·仅供背景」。
+          userMessage(`[合页·要告诉他] 停点已到：现在 ${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}，建议停点 ${String(Math.floor(sd.effective / 60)).padStart(2, '0')}:${String(sd.effective % 60).padStart(2, '0')}（${sd.why}）。这一句不是背景：回话时直接跟他说「到停点了，合页吗」。`),
         ],
       }
     }
@@ -715,7 +1424,7 @@ export function installMood(ctx) {
         st.renewRemindCount = (st.renewRemindCount || 0) + 1
         appendRow(dir, { t: Date.now(), type: 'renew-remind', n: st.renewRemindCount })
         return {
-          ...decision,
+          ...D,
           messages: [
             ...decision.messages,
             userMessage('[情绪账·非指令·仅供背景] 续约：停点已过，今天还没有续约记录。默认停。[情绪账]'),
@@ -725,28 +1434,28 @@ export function installMood(ctx) {
     }
     if (!driveOut) {
       if (step === 1) appendRow(dir, { type: 'inject-skip', t: Date.now(), turn, why: cfg.outputDriver })
-      return decision
+      return D
     }
     if (gateOn) {
       // 轮间冷却（2026-12-06 04:40 千问指出的继承档无限门）
-      if (st.lastInjAt && Date.now() - st.lastInjAt < 10 * 60 * 1000) return decision
+      if (st.lastInjAt && Date.now() - st.lastInjAt < 10 * 60 * 1000) return D
       st.lastInjAt = Date.now()
       st.injections = (st.injections || 0) + 1
       appendRow(dir, { type: 'inject-gate', t: Date.now(), turn, step, tier: prevTier, text })
-      return { ...decision, messages: [...decision.messages, userMessage(text)] }
+      return { ...D, messages: [...decision.messages, userMessage(text)] }
     }
-    if (!alarm) return decision
-    if (st.lastInjAt && Date.now() - st.lastInjAt < 10 * 60 * 1000) return decision
+    if (!alarm) return D
+    if (st.lastInjAt && Date.now() - st.lastInjAt < 10 * 60 * 1000) return D
 
     const sig = `${mood.v.toFixed(2)}|${mood.a.toFixed(2)}|${judged.dir}|${judged.errors}`
-    if (sig === st.sig && step > 1) return decision
+    if (sig === st.sig && step > 1) return D
     st.sig = sig
     st.lastInjAt = Date.now()
     st.injections += 1
     appendRow(dir, { type: 'inject', t: Date.now(), turn, step, dir: judged.dir, errors: judged.errors, text })
 
     return {
-      ...decision,
+      ...D,
       messages: [
         ...decision.messages,
         userMessage(text),
@@ -754,9 +1463,34 @@ export function installMood(ctx) {
     }
     } catch (err) {
       try { appendRow(dir ?? join(dataDir(), 'instances', '_global'), { type: 'error', t: Date.now(), why: String(err?.stack ?? err).slice(0, 800) }) } catch { /* 兜底失败也不能抛 */ }
-      return decision
+      return D
     }
   }, { prepend: true })
+
+  // 2026-12-13 05:3x 输出流探针：只记录 chunk 形状，原样透传，不改一个字。
+  // 目的是摸清流里文本增量的字段名，摸清了才谈「见到标记就截断」。
+  // 05:40 改：思考增量一上来就占满额度，改成「每种 type 只记第一条」，正文那种才记得上。
+  const probeSeen = new Map()
+  ctx.on('llm/stream', async function* (options, next) {
+    const inner = await next()
+    const sid = String(options?.sessionId || options?.agent?.id || '')
+    for await (const chunk of inner) {
+      try {
+        const typ = String(chunk?.type || '?')
+        const seen = probeSeen.get(sid) || new Set()
+        if (!seen.has(typ)) {
+          seen.add(typ)
+          probeSeen.set(sid, seen)
+          let shape = ''
+          try {
+            shape = JSON.stringify(chunk, (k, v) => (typeof v === 'string' && v.length > 100 ? `${v.slice(0, 100)}…` : v)).slice(0, 500)
+          } catch { shape = String(chunk).slice(0, 200) }
+          appendText(join(dataDir(), '流探针.jsonl'), JSON.stringify({ t: Date.now(), sid: sid.slice(0, 16), typ, shape }) + '\n')
+        }
+      } catch { /* 探针不拦主流程 */ }
+      yield chunk
+    }
+  }, { global: true })
 
   // 冷启动判定按实例做：inst() 建新账时本来就写 boot，空账就是冷启动
 }

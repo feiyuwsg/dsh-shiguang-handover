@@ -1,6 +1,6 @@
 {
   "name": "dsh-shiguang-handover",
-  "version": "0.9.26",
+  "version": "0.9.28",
   "private": false,
   "type": "module",
   "description": "让它像同事一样收工，也像同事一样开工——你的 AI 换个对话，不该把昨天忘掉；附带情绪账（状态、停点、存根）。",
@@ -28,14 +28,14 @@
     "index.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "docs",
     "icon.svg",
     "README.md",
     "LICENSE",
     "_selftest_run.mjs",
-    "mood",
+    "mood/*.js",
     "data/base-words.json",
-    "_selftest_mood.mjs"
+    "_selftest_mood.mjs",
+    "_selftest_sediment.mjs"
   ],
   "dsh": {
     "bundle": {
@@ -44,5 +44,8 @@
   },
   "bugs": {
     "url": "https://github.com/feiyuwsg/dsh-shiguang-handover/issues"
+  },
+  "engines": {
+    "dsh": ">=0.2.0-rc.1 <0.4.0-0"
   }
 }

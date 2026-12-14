@@ -28,7 +28,7 @@ export function judgeTurn(prev, cur) {
     if (tools !== p.tools) deltas.push(`工具 ${p.tools}→${tools}`)
   }
   const trace = {
-    rule: 'judge-v1',
+    rule: 'judge-v2',
     阈值: { 空: 'tools==0 且 chars<20', 负: 'errors>=1', 正: 'tools>=2' },
     取数: { errors, tools, chars },
     命中: errors >= 1 ? 'errors' : (tools >= 2 ? 'tools' : (tools === 0 && chars < 20 ? 'empty' : 'flat')),
@@ -287,20 +287,36 @@ export function classifyTier({ press = 0.5, unc = 0, ctl = 0, blocked = false, h
   return '继承'
 }
 
+/** 判档强度 0..1：证据多重的算多重，供 impactOf 拉对比（2026-12-12 他定「拉高对比不拉高基线」）。 */
+export function strengthOf({ errors = 0, repeat = 0, tools = 0 } = {}) {
+  const e = Number(errors) || 0
+  const r = Number(repeat) || 0
+  const t = Number(tools) || 0
+  const byErr = e > 0 ? Math.min(1, 0.45 + 0.25 * (Math.min(e, 3) - 1)) : 0
+  const byRep = r > 0 ? Math.min(0.9, 0.3 + 0.3 * (Math.min(r, 3) - 1)) : 0
+  const byOk = e === 0 && t >= 2 ? Math.min(0.6, 0.25 + 0.06 * Math.min(t, 6)) : 0
+  return +Math.max(byErr, byRep, byOk).toFixed(3)
+}
+
 export function impactOf(st, w = DEFAULT_W) {  const errors = Number(st?.errors ?? 0)
   const repeat = Number(st?.repeat ?? 0)
   const tools = Number(st?.tools ?? 0)
   const mins = Number(st?.ms ?? 0) / 60000
-  // 「同对象重复失败导致复发」加重（2026-12-06 04:30 他点名的缺口）
-  // ②「奖励试错本身」（2026-12-06 04:42 千问②之后的取舍）：拿掉「用了工具就少扣一点」的补偿；
-  // 只有「失败了还接着试」才给 +0.02，成功轮不加分（让 v 回中性），只说不动仍记 -0.01。
-  const v = -0.05 * Math.min(errors, 3) - 0.12 * Math.min(repeat, 3) + (errors > 0 && tools > 0 ? 0.02 : 0) + (tools > 0 ? 0 : -0.01)
-  const a = 0.04 * Math.min(errors, 3) + (repeat > 0 ? 0.05 : 0) + (mins >= 10 ? 0.03 : 0)
+  // 2026-12-12 判档拉对比（judge-v2）：原来的系数太小，读数全贴在零附近，偏离判不出来。
+  // 现在按证据量给幅度：一次失败、两次失败、连坐都拉开差距；顺利轮的加分也放大一档。
+  const strength = strengthOf({ errors, repeat, tools })
+  const neg = errors > 0 || repeat > 0
+  const v = neg
+    ? -0.22 * Math.min(errors, 3) - 0.12 * Math.min(repeat, 3) + (errors > 0 && tools > 0 ? 0.04 : 0)
+    : (tools >= 2 ? 0.10 + 0.03 * Math.min(tools, 4) : (tools > 0 ? 0 : -0.06))
+  const a = 0.22 * Math.min(errors, 3) + 0.10 * Math.min(repeat, 3) + (mins >= 10 ? 0.06 : 0)
   const d = 0.08 * controlOf(st, w) - 0.1 * Math.min(repeat, 2)
   return {
-    v: Math.max(-0.25, Math.min(0.15, v)),
-    a: Math.max(-0.2, Math.min(0.3, a)),
+    v: Math.max(-0.6, Math.min(0.22, v)),
+    a: Math.max(-0.2, Math.min(0.65, a)),
     d: Math.max(-0.22, Math.min(0.1, d)),
+    strength,
+    rule: 'judge-v2',
   }
 }
 
@@ -532,18 +548,24 @@ export function promote(counts, min = 5) {
     .sort((a, b) => b.n - a.n)
 }
 
-/** 骨架（dsh-shiguang-handover）读的账格式：只写兼容字段，不改它的文件结构。 */
+/** 骨架（dsh-shiguang-handover）读的账格式：只写兼容字段，不改它的文件结构。
+ *  2026-12-12 修：valence 原来取累积残值（几乎恒 0），现在优先取当轮冲击 impact。 */
 export function skeletonRow(state, dir, turn, extra = {}) {
   const d = new Date()
   const p2 = (n) => String(n).padStart(2, '0')
+  const iv = Number(extra?.impact?.v)
+  const ia = Number(extra?.impact?.a)
+  const strength = Number(extra?.impact?.strength ?? NaN)
+  const v = Number.isFinite(iv) ? iv : Number(state?.v ?? 0)
+  const a = Number.isFinite(ia) ? ia : Number(state?.a ?? 0.3)
   return {
     t: `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`,
     label: dir === '正' ? '顺' : dir === '负' ? '不顺' : dir === '空' ? '空' : '平',
-    valence: Number(state?.v ?? 0),
-    arousal: Number(state?.a ?? 0.3),
-    intensity: Math.abs(Number(state?.v ?? 0)),
+    valence: Number(v),
+    arousal: Number(a),
+    intensity: Number.isFinite(strength) ? strength : Math.abs(Number(v)),
     source: 'mood-ledger',
-    trace: { rule: 'mood-0.4.0', 档: dir },
+    trace: { rule: 'mood-0.4.0', 档: dir, 强度: Number.isFinite(strength) ? strength : null },
     turn,
     ...extra,
   }
