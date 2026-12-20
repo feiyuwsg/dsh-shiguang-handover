@@ -24,6 +24,7 @@ import { homedir } from 'node:os'
 import { randomUUID, createHash } from 'node:crypto'
 import { judgeTurn, impactOf, controlOf, DEFAULT_W, correctionSignal, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, asksAtEnd, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive, uncertaintyOf, pressOf, classifyTier, tierAction, relationOf, rollbackOf, RELATION_ACTIONS, touchesHardZone, claimShape, claimIntensity, strengthOf } from './logic.js'
 import { hisWords, normForCompare, pickByCount, renderSediment, WHOLE_MAX } from './sediment.js'
+import { isSelfWakeText, pickLatestMainSpeech } from './privateroom.js'
 
 /** 不依赖 dsh-llm 的包解析：按 createUserMessage 的形状自己造，冻结后交回。 */
 function userMessage(text) {
@@ -449,6 +450,50 @@ export function installMood(ctx) {
       'MNEMON VIEW TOOLS', 'USER.md (user profile)', '<available_skills>',
     ].some((m) => head.includes(m))
   }
+  /** 2026-12-16 主格-私轮分流：识别自醒消息、取主格最近原话、沿用主格最新情绪锚。 */
+  function isSelfWakeMessage(m, text) {
+    try { if (m && m.source && m.source.kind === 'speak-up') return true } catch {}
+    return isSelfWakeText(text)
+  }
+  function mainSidOf(root) {
+    try { return String(JSON.parse(readFileSync(join(root, '内容', '我', '状态', '运行', '主格.json'), 'utf8')).session || '') }
+    catch { return '' }
+  }
+  function isQqGroupSession(sid) {
+    try {
+      const base = join(homedir(), '.dsh', 'integrations', 'dsh-qq', 'bots')
+      for (const bot of readdirSync(base)) {
+        try {
+          const st = JSON.parse(readFileSync(join(base, bot, 'state.json'), 'utf8'))
+          for (const [k, v] of Object.entries(st?.sessions || {})) {
+            if (String(k).startsWith('group:') && String(v) === String(sid)) return true
+          }
+        } catch { /* 单个 bot 读不到就跳过 */ }
+      }
+    } catch { /* 没有 QQ 集成就当不是 */ }
+    return false
+  }
+  function latestMainSpeech(root) {
+    try {
+      const sid = mainSidOf(root)
+      if (!sid) return ''
+      const p = join(root, '内容', '我', '记忆', '原话.jsonl')
+      const rows = readFileSync(p, 'utf8').split('\n').filter((l) => l.trim()).map((l) => {
+        try { return JSON.parse(l) } catch { return null }
+      }).filter(Boolean)
+      return pickLatestMainSpeech(rows, sid)
+    } catch { return '' }
+  }
+  function holderMoodLines(root) {
+    try {
+      const k = mainSidOf(root).replace(/^session-/, '').slice(0, 8)
+      if (!k) return []
+      const j = JSON.parse(readFileSync(join(homedir(), '.dsh', '锚-' + k + '.json'), 'utf8'))
+      return String(j.note || '').split('\n').map((l) => l.trim())
+        .filter((l) => /^〖(底子|习惯|我这轮|落点|预判读数)〗/.test(l))
+    } catch { return [] }
+  }
+
   function writeAnchor(messages, agent, note) {
     const list = Array.isArray(messages) ? messages : []
     const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
@@ -815,10 +860,16 @@ export function installMood(ctx) {
     const list = Array.isArray(messages) ? messages : []
     // 2026-12-11 标签不带会话码：哪条会话由程序判断，不写在正文里
     const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
+    // 2026-12-16：QQ 群聊是轻量分身，所有锚都丢掉，只留一行行为提示。
+    if (isQqGroupSession(sid)) {
+      const qqLine = '〖分身〗 QQ群会话只回话：允许 qq_group_reply（优先）、qq_group_say、qq_group_follow、qq_group_wait、qq_group_image、qq_group_collect_sticker、qq_group_delete_sticker 七个群工具，以及只读查工作区文件的 read/glob/grep（群聊自己的表情包库在 内容\我\表情包\群聊\，先用 glob 找再用 qq_group_image 发；群里新图用 qq_group_collect_sticker 收藏，删图用 qq_group_delete_sticker，库上限 30 个；不能删 内容\我\表情包\ 顶层主人自己的表情包）；不能改文件、跑命令或改账，不跑自评/收尾脚本。回话一律调 qq_group_reply（group、texts 数组 1~8 条）一次完成发送和等待下一批（收到后静默 3 秒合批返回），不用正文说话，也不要拆成 say+wait 两次调用；它返回 ended=true 才结束本轮，正文只留零宽空格、不写〔记录〕。窗口内不要求每条都接话：判断这条/这批不需要回复，就什么都别发，直接调 qq_group_wait 继续等下一批。'
+      return { slim: qqLine, full: qqLine }
+    }
     const tag = '〖锚·原话截取〗'
     let his = ''
     let hisFull = ''
     let mine = ''
+    let autoWake = false
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i]
       // 2026-12-11 筛网：从尾部往前找。先碰到 assistant 说明顺序不对（混进了别的轮），整条不成；
@@ -846,12 +897,18 @@ export function installMood(ctx) {
       const keep = text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('>'))
       text = (keep.join('\n') || text).trim()
       if (!text) continue
+      // 2026-12-16：调度提醒 / speak-up 叫醒的那条不是他的话，不当原话、不拿去算情绪。
+      if (isSelfWakeMessage(m, text)) { autoWake = true; break }
       // 短句整句放；长句只留头尾，中间用省略号（不许把掐过的当全文）
       hisFull = text
       his = text.length <= 20 ? text : `${text.slice(0, 10)}…${text.slice(-10)}`
       break
     }
-    if (!his) {
+    if (autoWake) {
+      // 2026-12-16 主格-私轮分流：醒来这轮不是他问话；原话取主格对话最近一条真人原话，不拿调度文本凑。
+      hisFull = ''
+      his = latestMainSpeech(wsOf(agent))
+    } else if (!his) {
       // 2026-12-13：消息流里没捞到他的话时，锚不硬编，只认记忆舱
       const v = lastVaultSpeech(agent)
       if (!v) return ''
@@ -861,26 +918,43 @@ export function installMood(ctx) {
     // 2026-12-13 05:0x 舱落账比 pre-step 晚一步，所以读舱会读到上一条。堵法：先把这一条补进舱，
     // 再读舱。补账前反查我上一轮回复——自写的话一定先出现在我上轮正文里；短句必须整句出现才算撞上。
     let pending = ''
-    try {
-      const prevAsst = lastAssistantText(list)
-      const looksMine = !!prevAsst && !!hisFull && prevAsst.includes(hisFull)
-      const shortAndMine = looksMine && hisFull.length < 8
-      if (hisFull && !shortAndMine && step === 1) {
-        if (vaultAppend(agent, hisFull)) pending = hisFull
-      } else if (shortAndMine) {
-        // 短句又在我上轮出现过：不拿它当他的话，落一条痕迹，留给事后核
-        try {
-          appendText(join(wsOf(agent), '内容', '我', '情绪', '锚_拦截.log'),
-            `${new Date().toISOString()} 疑似自写：${hisFull}\n`)
-        } catch { /* 不拦主流程 */ }
+    if (!autoWake) {
+      try {
+        const prevAsst = lastAssistantText(list)
+        const looksMine = !!prevAsst && !!hisFull && prevAsst.includes(hisFull)
+        const shortAndMine = looksMine && hisFull.length < 8
+        if (hisFull && !shortAndMine && step === 1) {
+          if (vaultAppend(agent, hisFull)) pending = hisFull
+        } else if (shortAndMine) {
+          // 短句又在我上轮出现过：不拿它当他的话，落一条痕迹，留给事后核
+          try {
+            appendText(join(wsOf(agent), '内容', '我', '情绪', '锚_拦截.log'),
+              `${new Date().toISOString()} 疑似自写：${hisFull}\n`)
+          } catch { /* 不拦主流程 */ }
+        }
+      } catch { /* 补账失败就退回读舱 */ }
+    }
+    let anchorText = ''
+    if (autoWake) {
+      // 自醒这轮：不查本会话的旧原话，也不用主格的原话往本会话账里补账。
+      anchorText = his
+    } else {
+      const fromVault = lastVaultSpeech(agent) || pending
+      anchorText = fromVault || his
+    }
+    // 2026-12-16 情绪也接主格：直接沿用主格最新那份锚里的「我这轮／底子／习惯／落点／预判读数」，
+    // 不拿调度提醒重算；那份读不到才退回把主格最近原话喂给 moodLine。
+    let moodLines = []
+    if (autoWake) {
+      moodLines = holderMoodLines(wsOf(agent))
+      if (!moodLines.length) {
+        const mood = moodLine(agent, anchorText, '')
+        moodLines = mood ? mood.split('\n') : []
       }
-    } catch { /* 补账失败就退回读舱 */ }
-    const fromVault = lastVaultSpeech(agent) || pending
-    const anchorText = fromVault || his
-    // 2026-12-13 05:4x 他说「原话截取那部分没必要了，跟上面那句完整原话重复」：删掉单独那行，封口行里已带整句。
-    // 2026-12-13 03:58 他说「挪到前面」：锚块第一行就是「我这轮」，封口和原话往后排。
-    const mood = moodLine(agent, anchorText, mine)
-    const moodLines = mood ? mood.split('\n') : []
+    } else {
+      const mood = moodLine(agent, anchorText, mine)
+      moodLines = mood ? mood.split('\n') : []
+    }
     const reLine = moodLines.find((l) => l.includes('〖我这轮〗')) || ''
     const readLine = moodLines.find((l) => l.includes('〖预判读数〗')) || ''
     // 2026-12-13 04:25 他问「我能怎么帮你」——答：别靠我记性，每轮把停手线摆在眼前。
@@ -900,11 +974,52 @@ export function installMood(ctx) {
         return !!k && existsSync(join(homedir(), '.dsh', '锚-' + k + '.json'))
       } catch { return true }
     })()
-    const firstTurn = step === 1 && !seenBefore
+    const firstTurn = step === 1 && !seenBefore && !autoWake
+    const qqGroupFen = isQqGroupSession(sid)
+    const holderSidNow = mainSidOf(wsOf(agent))
+    const autoLine = autoWake
+      ? '〖自主轮〗 这一轮是你自己醒来的自主轮：不是分身，也不是主人在问你话；照样是温拾光。' +
+        (sid && holderSidNow && sid !== holderSidNow ? '正面交流在主对话里，这里是你私下想事的地方。' : '')
+      : ''
+    // 2026-12-16 主人定：一轮对话内按参与聊天的群友渐进注入标签：本轮开始空，谁参与就注入谁；同一人本轮不再重复注入；下一轮清空。
+    let qqTagLine = ''
+    let qqSlangLine = ''
+    if (qqGroupFen && step === 1) {
+      try {
+        const gid = qqGroupIdOfSession(sid)
+        const turnNow = _anchorTurn.get(_anchorId(agent)) ?? 0
+        if (gid) {
+          const tags = globalThis.__shiguangQqTurnTags || (globalThis.__shiguangQqTurnTags = new Map())
+          let ts = tags.get(gid)
+          if (!ts || ts.turn !== turnNow) { ts = { turn: turnNow, ids: new Set(), slangs: new Set() }; tags.set(gid, ts) }
+          if (!ts.ids) ts.ids = new Set()
+          if (!ts.slangs) ts.slangs = new Set()
+          const rawText = qqMessagesText(messages)
+          const ids = qqExtractSenderIdsFromText(rawText)
+          const parts = []
+          for (const id of ids) {
+            if (ts.ids.has(id)) continue
+            ts.ids.add(id)
+            parts.push(qqTagLabelOf(agent, id))
+          }
+          if (parts.length) qqTagLine = '〖群友〗 按QQ号认人：' + parts.join('；')
+          const actualText = qqActualPromptText(rawText)
+          qqSlangLine = qqSlangMatchLineOf(agent, actualText, ts)
+        }
+      } catch {}
+    }
+    // 2026-12-16 主人定：QQ 群里的会话默认永远是分身（自主轮反过来）。
+    const qqFenLine = qqGroupFen
+      ? '〖分身〗 这是 QQ 群会话，默认永远是分身：只回话；允许 qq_group_reply（优先）、qq_group_say、qq_group_follow、qq_group_wait、qq_group_image、qq_group_collect_sticker、qq_group_delete_sticker、qq_group_slang_query、qq_group_slang_submit 九个群工具，以及只读查工作区文件的 read/glob/grep（群聊自己的表情包库在 内容\我\表情包\群聊\，先用 glob 找再用 qq_group_image 发；群里新图用 qq_group_collect_sticker 收藏，删图用 qq_group_delete_sticker，库上限 30 个；不能删 内容\我\表情包\ 顶层主人自己的表情包；看不懂群里的词先用 qq_group_slang_query 查，库里没有的新黑话可用 qq_group_slang_submit 提候选）；不能改文件、跑命令或改账，不跑 score.py、tail_check.py、lease.py，不拿主格主意，不用问要不要设主格。回话一律调 qq_group_reply（group、texts 数组 1~8 条）一次完成发送和等待下一批（收到后静默 3 秒合批返回），不用正文说话，也不要拆成 say+wait 两次调用；它返回 ended=true 才结束本轮，正文只留零宽空格、不写〔记录〕。窗口内不要求每条都接话：判断这条/这批不需要回复，就什么都别发，直接调 qq_group_wait 继续等下一批。'
+        + (qqSlangLine ? '\n' + qqSlangLine : '')
+        + (qqTagLine ? '\n' + qqTagLine : '')
+      : ''
     // 2026-12-14 00:14 他定：权限说明 lease 里已有，提示别重复；新对话必然是分身，
-    // 所以要回的就一句——「这一轮我是分身，你要我继续做分身还是做主格？」，等他说了再动。
-    const bootLine = firstTurn
-      ? '〖0〗[必跑] 新对话第一轮：先跑 py tools/lease.py status，再第一句回他「这一轮我是分身，你要我继续做分身还是做主格？」，等他说了再动。之后不再提示。'
+    // 所以要回的就一句——「这一轮我是分身，你要我继续做分身还是做主格？」。
+    // 2026-12-18 他补：先问身份，紧接着就答他这轮的问题，别等他说了再动（防犹豫）。
+    // QQ 群会话永远是分身，不问这句。
+    const bootLine = (firstTurn && !qqGroupFen)
+      ? '〖0〗[必跑] 新对话第一轮：先跑 ./py.cmd tools/lease.py status，第一句回他「这一轮我是分身，你要我继续做分身还是做主格？」，问完紧接着就回答他这轮问的问题，别等他说了再动。之后不再提示。'
       : ''
     // 2026-12-14 06:48 他点破：人格只有身份页，没人读，聊一阵编程就漂走。
     // 注入只走第一步（full），每轮一次；摘的是 身份\人格锚.md，不是 12KB 正本。
@@ -917,12 +1032,58 @@ export function installMood(ctx) {
         return lines.length ? '〖我〗\n' + lines.join('\n') : ''
       } catch { return '' }
     })()
-    const slim = [bootLine, reLine, originLine(agent, anchorText)].filter(Boolean).join('\n')
+    const slim = [bootLine, autoLine, qqFenLine, reLine, originLine(agent, anchorText)].filter(Boolean).join('\n')
     const baseLine = moodLines.find((l) => l.includes('〖底子〗')) || ''
     const habitLine = moodLines.find((l) => l.includes('〖习惯〗')) || ''
     const spotLine = moodLines.find((l) => l.includes('〖落点〗')) || ''
-    const slim2 = [bootLine, baseLine, habitLine, reLine, originLine(agent, anchorText)].filter(Boolean).join('\n')
-    const full = [bootLine, baseLine, habitLine, reLine, spotLine, topicLine(agent, anchorText),
+    // 2026-12-14 21:4x 他定：锚读体检表里的红——有就报红，没有就不显示。
+    const redLine = (() => {
+      try {
+        const p = join(wsOf(agent), '内容', '我', '状态', '检查', '分档结果.json')
+        const st = JSON.parse(readFileSync(p, 'utf8'))
+        const rows = []
+        for (const k of ['1', '2', '3']) {
+          for (const r of (st[k] || [])) {
+            if (Array.isArray(r) && r[0] === '红') rows.push('〖红〗' + String(r[1] || '') + '：' + String(r[2] || '') + '（第一时间将红警报告诉他）')
+          }
+        }
+        return rows.length ? rows.slice(0, 8).join('\n') : ''
+      } catch { return '' }
+    })()
+    const scoreLine = (() => {
+      try {
+        const j = JSON.parse(readFileSync(join(wsOf(agent), '内容', '我', '状态', '评分', '最近.json'), 'utf8'))
+        let line = `〖分〗上轮评分：${j.score}｜总评分：${j.total}｜档：${j.tier || '常态'}`
+        const curTurn = _anchorTurn.get(_anchorId(agent)) ?? 0
+        if (j.tierChanged || (curTurn && curTurn % 6 === 0)) {
+          const r = _tierRules[j.tier] || ''
+          if (r) line += '\n' + r
+        }
+        return line
+      } catch { return '' }
+    })()
+    // 2026-12-16 工作向量：程序记的摩擦/推进/探索/缺口 + 姿态；只为给下一步一个抓手，不改 v·a·d 或反应表。
+    const workLine = (() => {
+      try {
+        const j = JSON.parse(readFileSync(join(wsOf(agent), '内容', '我', '状态', '评分', '最近.json'), 'utf8'))
+        const w = j.work
+        if (!w) return ''
+        let s = `〖工〗摩擦${Number(w.f) || 0}｜推进${w.p || '无工具'}｜探索${w.e || '无'}｜缺口${w.g || '无'}`
+        if (w.posture) s += ' → ' + w.posture
+        return s
+      } catch { return '' }
+    })()
+    // 2026-12-16 软锚：改文件/写稿不拦截，短提示取锚文件第一行；细则留在文件里。
+    const softAnchors = ['改文件', '写稿'].map((n) => {
+      try {
+        const lines = readFileSync(join(wsOf(agent), '内容', '我', '状态', '锚_触发', n + '.md'), 'utf8')
+          .split(/\r?\n/).map((l) => l.replace(/^\uFEFF/, '').trim()).filter(Boolean)
+        return lines[0] || ''
+      } catch { return '' }
+    }).filter(Boolean).join('\n')
+    const slim2 = [bootLine, autoLine, qqFenLine, baseLine, habitLine, redLine, scoreLine, workLine, reLine, originLine(agent, anchorText)].filter(Boolean).join('\n')
+    const topic = autoWake ? '' : topicLine(agent, anchorText)
+    const full = [bootLine, autoLine, qqFenLine, baseLine, habitLine, redLine, reLine, spotLine, scoreLine, workLine, softAnchors, topic,
       originLine(agent, anchorText), selfLine, stopLine, readLine].filter(Boolean).join('\n')
     return { slim: slim2, full }
   }
@@ -998,9 +1159,206 @@ function lastUserText(messages) {
     return ''
   }
 
+  function qqSlangLineOf(agent) {
+    try {
+      const p = join(wsOf(agent), '内容', '我', '状态', '群聊黑话.json')
+      const d = JSON.parse(readFileSync(p, 'utf8'))
+      const rows = (d.entries || []).filter((e) => e && e.status === 'confirmed' && e.term)
+      if (!rows.length) return ''
+      const parts = rows.slice(0, 30).map((e) => `${e.term}${Array.isArray(e.aliases) && e.aliases.length ? '（' + e.aliases.join('/') + '）' : ''}=${String(e.brief || e.meaning || '').replace(/\s+/g, ' ').slice(0, 80)}`)
+      return '〖黑话〗 群聊词义（只作理解参考）：' + parts.join('；')
+    } catch { return '' }
+  }
+
+  function qqSlangMatchLineOf(agent, text, ts) {
+    try {
+      const raw = String(text || '')
+      if (!raw) return ''
+      const p = join(wsOf(agent), '内容', '我', '状态', '群聊黑话.json')
+      const d = JSON.parse(readFileSync(p, 'utf8'))
+      const rows = (d.entries || []).filter((e) => e && e.status === 'confirmed' && e.term)
+      if (!ts.slangs) ts.slangs = new Set()
+      const low = raw.toLowerCase()
+      const parts = []
+      for (const e of rows) {
+        if (ts.slangs.has(e.term)) continue
+        const keys = [e.term, ...(Array.isArray(e.aliases) ? e.aliases : [])]
+          .filter((x) => typeof x === 'string' && x.trim() && (x === e.term || x.trim().length >= 2))
+        if (!keys.some((k) => low.includes(String(k).toLowerCase()))) continue
+        ts.slangs.add(e.term)
+        parts.push(`${e.term}=${String(e.brief || e.meaning || '').replace(/\s+/g, ' ').slice(0, 80)}`)
+      }
+      return parts.length ? '〖黑话〗 群聊词义（只作理解参考）：' + parts.join('；') : ''
+    } catch { return '' }
+  }
+
+  function qqActualPromptText(messages) {
+    try {
+      let t = qqMessagesText(messages)
+      t = t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+      const gi = t.lastIndexOf('（本群ID：')
+      if (gi >= 0) {
+        const end = t.indexOf('\n\n', gi)
+        if (end >= 0) t = t.slice(end + 2)
+      }
+      t = t.replace(/<dsh_im_source>[\s\S]*?<\/dsh_im_source>/g, ' ')
+        .replace(/<dsh_im_source_guidance>[\s\S]*?<\/dsh_im_source_guidance>/g, ' ')
+        .replace(/<dsh_im_reply_to>[\s\S]*?<\/dsh_im_reply_to>/g, ' ')
+      return t.trim()
+    } catch { return '' }
+  }
+
+  function isQqGroupSessionOf(agent) {
+    const sid = String(agent?.session?.id ?? agent?.id ?? '')
+    if (!sid) return false
+    try {
+      const dir = join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'integrations', 'dsh-qq', 'bots')
+      for (const b of readdirSync(dir)) {
+        try {
+          const st = JSON.parse(readFileSync(join(dir, b, 'state.json'), 'utf8'))
+          for (const [k, v] of Object.entries(st.sessions || {})) if (k.startsWith('group:') && v === sid) return true
+          for (const [k, ring] of Object.entries(st.rings || {})) {
+            if (!k.startsWith('group:') || !Array.isArray(ring?.entries)) continue
+            if (ring.entries.some((e) => String(e?.sessionId || '') === sid)) return true
+          }
+        } catch {}
+      }
+    } catch {}
+    return false
+  }
+
+  function rememberQqMembersFromText(agent, text) {
+    try {
+      const raw = String(text || '')
+      const ids = new Set()
+      for (const line of raw.split('\n')) {
+        const m = line.match(/^([0-9A-Fa-f]{32})：/)
+        if (m) ids.add(m[1])
+      }
+      const src = raw.match(/"senderId"\s*:\s*"([0-9A-Fa-f]{32})"/)
+      if (src) ids.add(src[1])
+      if (!ids.size) return
+      const p = join(wsOf(agent), '内容', '我', '状态', '群友备注.json')
+      let d = { version: 1, members: {} }
+      try { d = JSON.parse(readFileSync(p, 'utf8')) } catch {}
+      if (!d.members || typeof d.members !== 'object') d.members = {}
+      const now = new Date().toISOString()
+      let changed = false
+      for (const sid of ids) {
+        const cur = d.members[sid]
+        if (!cur) {
+          d.members[sid] = { label: '群友·' + sid.slice(-4), nickname: '', note: '', firstSeen: now, lastSeen: now, count: 1 }
+          changed = true
+        } else if (cur.lastSeen !== now) {
+          cur.lastSeen = now
+          changed = true
+        }
+      }
+      if (changed) {
+        d.updated = now
+        mkdirSync(dirname(p), { recursive: true })
+        const tmp = p + '.tmp'
+        fsWriteSync(tmp, JSON.stringify(d, null, 2) + '\n')
+        _renameSync(tmp, p)
+        try {
+          const lines = Object.entries(d.members || {}).slice(0, 200).map(([sid, e]) => {
+            const note = String(e?.note || '').replace(/\s+/g, ' ').trim()
+            return `${sid}=${e?.label || '群友'}${note ? '（' + note.slice(0, 60) + '）' : ''}`
+          })
+          const tp = join(wsOf(agent), '内容', '我', '状态', '群友备注.txt')
+          const ttmp = tp + '.tmp'
+          fsWriteSync(ttmp, lines.join('\n') + '\n')
+          _renameSync(ttmp, tp)
+        } catch {}
+      }
+    } catch {}
+  }
+
+  function qqGroupIdOfSession(sid) {
+    if (!sid) return ''
+    try {
+      const dir = join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'integrations', 'dsh-qq', 'bots')
+      for (const b of readdirSync(dir)) {
+        try {
+          const st = JSON.parse(readFileSync(join(dir, b, 'state.json'), 'utf8'))
+          for (const [k, v] of Object.entries(st.sessions || {})) {
+            if (k.startsWith('group:') && String(v) === String(sid)) return k.slice('group:'.length)
+          }
+          for (const [k, ring] of Object.entries(st.rings || {})) {
+            if (!k.startsWith('group:') || !Array.isArray(ring?.entries)) continue
+            if (ring.entries.some((e) => String(e?.sessionId || '') === String(sid))) return k.slice('group:'.length)
+          }
+        } catch {}
+      }
+    } catch {}
+    return ''
+  }
+
+  function qqTagLabelOf(agent, sid) {
+    let label = '群友·' + String(sid).slice(-4)
+    let note = ''
+    try {
+      const p = join(wsOf(agent), '内容', '我', '状态', '群友备注.json')
+      const d = JSON.parse(readFileSync(p, 'utf8'))
+      const e = (d.members || {})[sid]
+      if (e?.label) label = String(e.label)
+      note = String(e?.note || '').replace(/\s+/g, ' ').slice(0, 40)
+    } catch {}
+    return `${sid}=${label}${note ? '（' + note + '）' : ''}`
+  }
+
+  function qqExtractSenderIdsFromText(text) {
+    let t = String(text || '')
+    // 去掉群里最近历史块，只留本轮实际消息；否则没参与这轮的旧人会混进来
+    t = t.replace(/（群里最近的[\s\S]*?（本群ID：/g, '（本群ID：')
+    const ids = []
+    const seen = new Set()
+    const push = (id) => { if (id && !seen.has(id)) { seen.add(id); ids.push(id) } }
+    const reSrc = /<dsh_im_source>[^<]*"senderId"\s*:\s*"([0-9A-Fa-f]{32})"/g
+    let m
+    while ((m = reSrc.exec(t))) push(m[1])
+    const reJson = /"senderId"\s*:\s*"([0-9A-Fa-f]{32})"/g
+    while ((m = reJson.exec(t))) push(m[1])
+    const reLine = /^([0-9A-Fa-f]{32})：/gm
+    while ((m = reLine.exec(t))) push(m[1])
+    return ids
+  }
+
+  function qqMessagesText(messages) {
+    const list = Array.isArray(messages) ? messages : []
+    const parts = []
+    for (const m of list) {
+      if (!m) continue
+      if (typeof m === 'string') { parts.push(m); continue }
+      const c = m.content
+      if (typeof c === 'string') parts.push(c)
+      else if (Array.isArray(c)) {
+        for (const b of c) {
+          if (b && b.type === 'text' && typeof b.text === 'string') parts.push(b.text)
+        }
+      }
+    }
+    return parts.join('\n')
+  }
+
+  function qqMemberLineOf(agent) {
+    try {
+      const p = join(wsOf(agent), '内容', '我', '状态', '群友备注.json')
+      const d = JSON.parse(readFileSync(p, 'utf8'))
+      const rows = Object.entries(d.members || {}).filter(([sid, e]) => sid && e && (e.label || e.note))
+      if (!rows.length) return ''
+      const parts = rows.slice(0, 60).map(([sid, e]) => {
+        const note = String(e.note || '').replace(/\s+/g, ' ').slice(0, 40)
+        return `${sid}=${e.label || '群友'}${note ? '（' + note + '）' : ''}`
+      })
+      return '〖群友〗 按QQ号认人（senderId=标签）：' + parts.join('；')
+    } catch { return '' }
+  }
+
   function moodEvent(agent, messages) {
     const text = lastUserText(messages)
     if (!text || text.length < 2) return
+    if (isQqGroupSessionOf(agent)) rememberQqMembersFromText(agent, text)
     let row = null
     if (MOOD_NEG.test(text)) row = { label: '否', v: -0.3, a: 0.5 }
     else if (MOOD_YES.test(text)) row = { label: '认', v: 0.2, a: 0.3 }
@@ -1010,9 +1368,11 @@ function lastUserText(messages) {
       else row = { label: '赶', v: -0.1, a: 0.7 }
     }
     if (!row) return
-    const p = join(wsOf(agent), '内容', '我', '情绪', '读数_自动.jsonl')
+    const isGroup = isQqGroupSessionOf(agent)
+    const p = join(wsOf(agent), '内容', '我', '情绪', isGroup ? '读数_自动_群聊.jsonl' : '读数_自动.jsonl')
     mkdirSync(dirname(p), { recursive: true })
     fsWriteSync(p, JSON.stringify({ t: Date.now(), label: row.label, v: row.v, a: row.a, cause: text.slice(0, 12) }) + '\n', { flag: 'a' })
+    if (isGroup) return
     // 2026-12-14 关系账户：否→纠正、认→夸、赶→催。只做小账，出错不拦主流程。
     const relMap = { 否: '纠正', 认: '夸', 赶: '催' }
     try {
@@ -1026,7 +1386,515 @@ function lastUserText(messages) {
     } catch { /* 关系账户出问题不影响主流程 */ }
   }
 
+  // 2026-12-14 23:2x 锚下放：预设词拆成按触发的锚，只有命中才出现。
+  const _anchorShown = new Map()
+  const _anchorTurn = new Map()
+  const _anchorId = (agent) => String(agent?.id || agent?.session?.id || '')
+  const _anchorRule = (agent, name) => {
+    try {
+      const p = join(wsOf(agent), '内容', '我', '状态', '锚_触发', name + '.md')
+      return readFileSync(p, 'utf8').replace(/^\uFEFF/, '').trim()
+    } catch { return '' }
+  }
+  const _anchorState = (agent, turn) => {
+    const id = _anchorId(agent)
+    let st = _anchorShown.get(id)
+    if (!st || st.turn !== turn) { st = { turn, set: new Set() }; _anchorShown.set(id, st) }
+    return st
+  }
+  // 2026-12-15 锚评分 + 档位
+  const _tierRules = {
+    '舒展': '舒展档：答完可补一句自己的判断；可主动问一句要不要继续；可带一点温度；仍不铺陈、不列小标题套话。',
+    '常态': '常态档：结论→理由，短句直给；照问题答；前提不全先问。',
+    '收紧': '收紧档：只答被问的，不主动开新话题、不顺手做第二件；先复述他的问题或前提再答；不确定写不确定，少用「我觉得/应该」。',
+    '警诫': '警诫档：只回最小必要：指出上轮违反的具体锚 + 这轮怎么改 + 需要时问一个问题；不解释不铺陈不办事；先做修复动作。',
+  }
+  const _scoreState = new Map()
+  const _scoreReads = new Map()
+  const _scoreCallStart = new Map()
+  const _scoreMarkStart = (exec) => {
+    try {
+      if (!exec || !exec.callId) return
+      const k = String(exec.callId)
+      if (_scoreCallStart.size > 300) _scoreCallStart.clear()
+      _scoreCallStart.set(k, Date.now())
+    } catch {}
+  }
+  const _scoreText = (v, depth = 0) => {
+    if (v == null || depth > 4) return ''
+    if (typeof v === 'string') return v
+    if (Array.isArray(v)) return v.map((x) => _scoreText(x, depth + 1)).join('\n')
+    if (typeof v === 'object') {
+      if (typeof v.text === 'string') return v.text
+      const parts = []
+      for (const k of ['content', 'value', 'output', 'message', 'result']) {
+        if (v[k] != null) parts.push(_scoreText(v[k], depth + 1))
+      }
+      if (parts.length) return parts.join('\n')
+      try { return JSON.stringify(v) } catch { return '' }
+    }
+    return String(v)
+  }
+  const _scoreDirOf = (agent) => join(wsOf(agent), '内容', '我', '状态', '评分')
+  const _scoreId = (agent) => _anchorId(agent)
+  // 2026-12-21 主人定（m05124）：收尾自评改走轻量调用，不再为打分多起一轮完整上下文。
+  const _lightTexts = new Map()   // 会话|turn -> { user, assistant }
+  const _lightKey = (agent, turn) => _scoreId(agent) + '|' + String(turn)
+  const _lastAssistantText = (messages) => {
+    try {
+      const list = Array.isArray(messages) ? messages : []
+      for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i]
+        if (!m || m.role !== 'assistant') continue
+        let t = typeof m.content === 'string' ? m.content : ''
+        if (!t && Array.isArray(m.content)) t = m.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n')
+        t = String(t || '').trim()
+        if (t) return t.slice(0, 2000)
+      }
+    } catch {}
+    return ''
+  }
+  const _scoreTierNow = (agent) => {
+    try {
+      const st = _scoreState.get(_scoreId(agent))
+      if (st && st.tier) return st.tier
+      const j = JSON.parse(readFileSync(join(_scoreDirOf(agent), '最近.json'), 'utf8'))
+      return j.tier || '常态'
+    } catch { return '常态' }
+  }
+  const _scoreTrig = (agent, key) => {
+    try { const st = _scoreState.get(_scoreId(agent)); if (st && key) st.trig[key] = true } catch {}
+  }
+  const _scoreRead = (agent, what, t) => {
+    try {
+      const id = _scoreId(agent)
+      const r = _scoreReads.get(id) || {}
+      r[what] = t || Date.now()
+      _scoreReads.set(id, r)
+    } catch {}
+  }
+  const _scoreHasSelf = (agent, sid, turn) => {
+    try {
+      const f = join(_scoreDirOf(agent), '自评.jsonl')
+      if (!existsSync(f)) return false
+      for (const x of readFileSync(f, 'utf8').split('\n')) {
+        if (!x.trim()) continue
+        try { const r = JSON.parse(x); if (r.sid === sid && r.turn === turn) return true } catch {}
+      }
+    } catch {}
+    return false
+  }
+  const _scoreOnStep = (agent, turn, step) => {
+    try {
+      if (step !== 1) return
+      const id = _scoreId(agent)
+      const prev = _scoreState.get(id)
+      if (prev && prev.turn === turn) return
+      if (prev) { try { _scoreFinalize(agent, prev) } catch {} }
+      const st = {
+        turn, sid: id, startedAt: Date.now(), trig: {}, py: [], novelWrites: [], checks: [],
+        dshActed: false, dshDesktop: false, dshCopy: false,
+        toolCalls: 0, toolOk: 0, toolErrors: 0, toolEmpty: 0, toolRetries: 0,
+        waits: 0, totalMs: 0, maxMs: 0, gapAsked: 0, edits: 0,
+        keyPrev: {}, lastKey: '', lastOutcome: '', afterErrorNew: false,
+      }
+      try {
+        const l = JSON.parse(readFileSync(join(_scoreDirOf(agent), '最近.json'), 'utf8'))
+        st.tier = l.tier || '常态'
+        st.tierChanged = !!l.tierChanged
+        st.prevBad = l.bad || []
+      } catch { st.tier = '常态'; st.prevBad = [] }
+      _scoreState.set(id, st)
+      const dir = _scoreDirOf(agent)
+      mkdirSync(dir, { recursive: true })
+      const safe = String(id).replace(/[^A-Za-z0-9_.-]/g, '_')
+      writeFileSync(join(dir, '当前轮_' + safe + '.json'), JSON.stringify({ sid: id, turn, startedAt: st.startedAt }))
+    } catch {}
+  }
+  const _scoreObserve = (exec, decision, result) => {
+    try {
+      if (!exec) return
+      const agent = exec.agent
+      const st = _scoreState.get(_scoreId(agent))
+      if (!st) return
+      const name = String(exec.name || '')
+      const args = exec.arguments || {}
+      const argsText = JSON.stringify(args)
+      const cmd = String(args.command || args.cmd || '')
+      const quietTool = (name === 'pwsh' || name === 'bash') && /tools[\\/](score|tail_check|last_turn|ground_gate|lease)\.py/i.test(cmd)
+      // 2026-12-16 工作向量：记录工具结果本身的摩擦（错/空/重试/长等），不改工具结果。
+      try {
+        if (result !== undefined && !quietTool) {
+          const text = _scoreText(result && result.value !== undefined ? result.value : result && result.content)
+          const head = text.slice(0, 200)
+          const isErr = Boolean(result && result.isError) || /^\s*(error|exception|traceback)/i.test(head) || /失败|找不到|拒绝|错误/.test(head)
+          const isEmpty = !isErr && text.trim().length < 5
+          const key = name + '|' + (() => { try { return JSON.stringify(args) } catch { return '' } })()
+          st.toolCalls = (st.toolCalls || 0) + 1
+          st.keyPrev = st.keyPrev || {}
+          const prevOutcome = st.keyPrev[key]
+          if (prevOutcome === 'err' || prevOutcome === 'empty') st.toolRetries = (st.toolRetries || 0) + 1
+          if (st.lastOutcome === 'err' && st.lastKey && st.lastKey !== key) st.afterErrorNew = true
+          st.keyPrev[key] = isErr ? 'err' : (isEmpty ? 'empty' : 'ok')
+          st.lastKey = key
+          st.lastOutcome = isErr ? 'err' : (isEmpty ? 'empty' : 'ok')
+          if (isErr) st.toolErrors = (st.toolErrors || 0) + 1
+          else if (isEmpty) st.toolEmpty = (st.toolEmpty || 0) + 1
+          else st.toolOk = (st.toolOk || 0) + 1
+          const cid = String(exec.callId || '')
+          const t0 = _scoreCallStart.get(cid)
+          if (t0) {
+            _scoreCallStart.delete(cid)
+            const ms = Math.max(0, Date.now() - t0)
+            st.totalMs = (st.totalMs || 0) + ms
+            st.maxMs = Math.max(st.maxMs || 0, ms)
+            if (ms >= 30000) st.waits = (st.waits || 0) + 1
+          }
+          if (name === 'ask_user_question') st.gapAsked = (st.gapAsked || 0) + 1
+        }
+      } catch {}
+      if (!decision || decision.kind !== 'accept') return
+      const target = String(args.file_path || args.path || args.target || '')
+      const now = Date.now()
+      if (name === 'plugin_manager') st.dshActed = true
+      if ((name === 'pwsh' || name === 'bash') && (/\bdsh\s+(plugin|market|profile|add|remove|update)\b/i.test(cmd) || /(Stop-Process|taskkill)/i.test(cmd))) st.dshActed = true
+      if (/([\\/]\.dsh[\\/](sessions|storages|profiles)|cordis\.patch\.yml|cordis\.yml)/i.test(argsText)) st.dshActed = true
+      if (name === 'pwsh' || name === 'bash') {
+        const scoreCall = /tools[\\/]score\.py/.test(cmd)
+        if (!scoreCall && /(^|[\s"'（(/\\])(py(\.cmd)?|python)([\s"'）)]|$)/i.test(cmd)) {
+          const ok = /(^|\s)(\.\/)?py\.cmd\s+tools[\\/][^\s"']+\.py/i.test(cmd)
+          st.py.push(ok)
+        }
+        if (/写前必读_一页/.test(cmd)) _scoreRead(agent, 'read1', now)
+        if (/踩坑记录/.test(cmd)) _scoreRead(agent, 'read2', now)
+        if (/check_all\.py/.test(cmd)) st.checks.push(now)
+        if (/Desktop[\\\/]\.dsh/i.test(cmd)) st.dshDesktop = true
+        if (/(Copy-Item|Move-Item|xcopy|copy\s).*node_modules/i.test(cmd)) st.dshCopy = true
+      }
+      if (name === 'read') {
+        const p = target || argsText
+        if (/写前必读_一页/.test(p)) _scoreRead(agent, 'read1', now)
+        if (/踩坑记录/.test(p)) _scoreRead(agent, 'read2', now)
+      }
+      if (name === 'edit' || name === 'write' || name === 'apply_patch') {
+        const p = target || argsText
+        st.edits = (st.edits || 0) + 1
+        if (/小说[\\/](正文|练习)/.test(p)) st.novelWrites.push(now)
+        if (/Desktop[\\\/]\.dsh/i.test(p)) st.dshDesktop = true
+      }
+    } catch {}
+  }
+  const _scoreFinalize = (agent, st) => {
+    const dir = _scoreDirOf(agent)
+    let prog = 0
+    const bad = []
+    if (st.py.length) {
+      if (st.py.every(Boolean)) prog += 1
+      else { prog += -2; bad.push('改文件:python 命令没走 ./py.cmd tools/x.py') }
+    }
+    if (st.novelWrites.length) {
+      const t0 = st.novelWrites[0]
+      const rr = _scoreReads.get(st.sid) || {}
+      const r1 = rr.read1 && rr.read1 <= t0 + 2000
+      const r2 = rr.read2 && rr.read2 <= t0 + 2000
+      if (r1 || r2) {
+        if (r1 && r2) prog += 1
+        else { prog += -2; bad.push('写稿:写前没读齐必读/踩坑') }
+      } else { prog += -2; bad.push('写稿:写前没读必读/踩坑') }
+      if (st.checks.some((t) => t >= t0)) prog += 1
+      else { prog += -2; bad.push('写稿:写完没跑 check_all') }
+    }
+    if (st.trig['动DSH'] && st.dshActed) {
+      if (st.dshDesktop || st.dshCopy) { prog += -2; bad.push('动DSH:碰了副本或手拷 node_modules') }
+      else prog += 1
+    }
+    let self = 0
+    try {
+      const f = join(dir, '自评.jsonl')
+      if (existsSync(f)) {
+        for (const x of readFileSync(f, 'utf8').split('\n')) {
+          if (!x.trim()) continue
+          try {
+            const r = JSON.parse(x)
+            if (r.sid === st.sid && r.turn === st.turn) self += Number(r.self) || 0
+          } catch {}
+        }
+      }
+    } catch {}
+    if (self < 0) bad.push('自评:' + self)
+    const delta = prog + self
+    // 2026-12-16 工作向量：只记录本轮真实发生的摩擦与推进，不改纪律分档的算法。
+    const errN = st.toolErrors || 0
+    const emptyN = st.toolEmpty || 0
+    const retryN = st.toolRetries || 0
+    const waitN = st.waits || 0
+    const fN = errN + emptyN + retryN
+    const callsN = st.toolCalls || 0
+    const okN = st.toolOk || 0
+    const pState = callsN === 0 ? '无工具' : ((okN > 0 || st.checks.length > 0 || st.novelWrites.length > 0) ? '有' : '无')
+    const eState = st.afterErrorNew ? '有' : '无'
+    const gState = (st.gapAsked || 0) > 0 ? '有' : '无'
+    const cause = []
+    if (gState === '有') cause.push('缺口')
+    if (errN || emptyN) cause.push('工具')
+    if (retryN) cause.push('路')
+    if (waitN) cause.push('等待')
+    if (bad.length) cause.push('我')
+    if (!cause.length) cause.push('无')
+    const posture = gState === '有' ? '停问'
+      : (fN >= 2 ? (pState === '无' ? '换路' : '支持')
+        : (pState === '无' && callsN > 0 ? '换路' : ''))
+    const work = {
+      f: fN, err: errN, empty: emptyN, retry: retryN, wait: waitN,
+      p: pState, e: eState, g: gState, cause, posture,
+      calls: callsN, ok: okN, ms: st.totalMs || 0,
+    }
+    let total = delta
+    let rolling = delta
+    let tier = '常态'
+    let tierChanged = false
+    try {
+      const recs = []
+      const rf = join(dir, '轮次.jsonl')
+      if (existsSync(rf)) {
+        for (const x of readFileSync(rf, 'utf8').split('\n')) {
+          if (!x.trim()) continue
+          try { recs.push(JSON.parse(x)) } catch {}
+        }
+      }
+      const tf = join(dir, '累计.json')
+      let oldTotal = 0
+      if (existsSync(tf)) { try { oldTotal = Number(JSON.parse(readFileSync(tf, 'utf8')).total) || 0 } catch {} }
+      const CAP = 20
+      let applied = delta
+      if (delta > 0 && oldTotal > 0) applied = delta * Math.max(0, 1 - oldTotal / CAP)
+      else if (delta < 0 && oldTotal < 0) applied = delta * Math.max(0, 1 + oldTotal / CAP)
+      total = Math.max(-CAP, Math.min(CAP, oldTotal + applied))
+      const sf = join(dir, '状态.json')
+      let stt = { badStreak: 0, goodStreak: 0, lockTight: 0 }
+      try { stt = { ...stt, ...JSON.parse(readFileSync(sf, 'utf8')) } } catch {}
+      const recent = [...recs, { score: delta }].slice(-5)
+      rolling = recent.reduce((a, b) => a + (Number(b.score) || 0), 0)
+      let raw = '常态'
+      if (rolling >= 12) raw = '舒展'
+      else if (rolling >= 0) raw = '常态'
+      else if (rolling >= -8) raw = '收紧'
+      else raw = '警诫'
+      if (raw === '警诫') stt.badStreak = (stt.badStreak || 0) + 1; else stt.badStreak = 0
+      if (raw === '舒展') stt.goodStreak = (stt.goodStreak || 0) + 1; else stt.goodStreak = 0
+      let relEvent = ''
+      if (stt.badStreak >= 2) {
+        relEvent = '弄错'; stt.badStreak = 0; stt.lockTight = Math.max(stt.lockTight || 0, 2)
+      }
+      if (stt.goodStreak >= 3) {
+        relEvent = relEvent || '夸'; stt.goodStreak = 0; stt.lockTight = Math.max(0, (stt.lockTight || 0) - 1)
+      }
+      try {
+        const rel = JSON.parse(readFileSync(join(wsOf(agent), '内容', '我', '人格', '关系.json'), 'utf8'))
+        if ((Number(rel.trust) || 0) < 0.35 || (Number(rel.distance) || 0) < 0.35) stt.lockTight = Math.max(stt.lockTight || 0, 2)
+      } catch {}
+      const lock = Number(stt.lockTight) || 0
+      tier = (lock > 0 && (raw === '舒展' || raw === '常态')) ? '收紧' : raw
+      if (lock > 0) stt.lockTight = lock - 1
+      const prev = recs.length ? recs[recs.length - 1] : null
+      tierChanged = !prev || prev.tier !== tier
+      const rec = { sid: st.sid, turn: st.turn, program: prog, self, score: delta, total, rolling, tier, tierChanged, delta, bad, work, trig: Object.keys(st.trig), at: Date.now() }
+      writeFileSync(tf, JSON.stringify({ total, updatedAt: Date.now() }))
+      writeFileSync(sf, JSON.stringify(stt))
+      appendText(rf, JSON.stringify(rec) + '\n')
+      writeFileSync(join(dir, '最近.json'), JSON.stringify(rec))
+      if (relEvent) {
+        try {
+          const py = join(wsOf(agent), 'tools', 'relation.py')
+          if (existsSync(py)) spawnSync(findPy(), [py, '--event', relEvent, '--w', relEvent === '弄错' ? '0.6' : '0.4'], { encoding: 'utf8', timeout: 6000, windowsHide: true })
+        } catch {}
+      }
+    } catch {}
+  }
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    try { _scoreMarkStart(exec) } catch {}
+    try {
+      const agent = exec?.agent
+      const name = String(exec?.name || '')
+      const argsText = JSON.stringify(exec?.arguments || {})
+      const editTool = name === 'edit' || name === 'write' || name === 'apply_patch'
+      const shellTool = name === 'pwsh' || name === 'bash'
+      const isScoreCmd = shellTool && /tools[\\/]score\.py/.test(argsText)
+      if (isScoreCmd) return next()
+      const writeCmd = shellTool && /(Set-Content|Out-File|Add-Content|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|Tee-Object|Export-Csv|Set-ItemProperty|write_text|writeFile|os\.replace)/i.test(argsText)
+      const redirectCmd = shellTool && /(^|[^<>\w=-])>{1,2}\s*[^&\s=]/i.test(argsText)
+      const pyCmd = shellTool && /(^|[\s"'（(/\\])(py(\.cmd)?|python)([\s"'）)]|$)/i.test(argsText)
+      const nodeCmd = shellTool && /(^|[\s"'（(/\\])node([\s"'）)]|$)/i.test(argsText)
+      const dshCli = shellTool && (/\bdsh\s+(plugin|market|profile|add|remove|update)\b/i.test(argsText) || /(Stop-Process|taskkill)/i.test(argsText))
+      const pmWrite = name === 'plugin_manager' && /^(set_plugin|set_bundle|install_bundle|remove_bundle|set_version_exemption)$/.test(String(exec?.arguments?.action || ''))
+      let target = ''
+      try { target = String(exec?.arguments?.file_path || exec?.arguments?.path || exec?.arguments?.target || '') } catch {}
+      const targetText = editTool ? (target || argsText) : argsText
+      const isNovel = /小说[\\/](正文|练习)/.test(targetText)
+      const tier = _scoreTierNow(agent)
+      const proactive = ['bili_reply', 'bili_send_message', 'bili_triple', 'bili_config', 'bili_login_start', 'bili_setup', 'schedule_create', 'schedule_edit', 'dsh_im_return_file'].includes(name)
+      if ((editTool || writeCmd || redirectCmd) && /内容[\\/]我[\\/]状态[\\/]评分/.test(targetText)) {
+        return { kind: 'deny', reason: '评分文件由程序维护，不能直接写。' }
+      }
+      if ((tier === '收紧' || tier === '警诫') && (proactive || pmWrite)) {
+        return { kind: 'deny', reason: '档位「' + tier + '」：先不做主动/外发/改插件的事，只回当前被问的。' }
+      }
+      if ((tier === '收紧' || tier === '警诫') && isNovel && (editTool || writeCmd || redirectCmd || pyCmd || nodeCmd)) {
+        return { kind: 'deny', reason: '档位「' + tier + '」：先不写新稿。' }
+      }
+      if (tier === '警诫' && (editTool || writeCmd || redirectCmd || pyCmd || nodeCmd || dshCli || pmWrite)) {
+        return { kind: 'deny', reason: '警诫档：这轮只读和修复，先别改东西；先读必读/跑 check_all/自评。' }
+      }
+      if (!editTool && !writeCmd && !redirectCmd && !pyCmd && !nodeCmd && !dshCli && !pmWrite) return next()
+      const st = _anchorState(agent, _anchorTurn.get(_anchorId(agent)) ?? 0)
+      const prot = /([\\/]\.dsh[\\/](sessions|storages|profiles)|session\.v4\.jsonl|overview-cache|cordis\.patch\.yml|cordis\.yml|[\\/]profiles[\\/]desktop[\\/]node_modules)/i
+      if (prot.test(targetText)) {
+        _scoreTrig(agent, '动DSH')
+        const r = _anchorRule(agent, '动DSH')
+        if (r) return { kind: 'deny', reason: r }
+      }
+      if (dshCli || pmWrite) {
+        _scoreTrig(agent, '动DSH')
+        if (!st.set.has('动DSH')) {
+          const r = _anchorRule(agent, '动DSH')
+          if (r) { st.set.add('动DSH'); return { kind: 'deny', reason: r } }
+        }
+        return next()
+      }
+      _scoreTrig(agent, isNovel ? '写稿' : '改文件')
+      // 2026-12-16 软锚：改文件/写稿平时不拦截；短提示在 step-1 锚里，纪律评分照算。
+      // 只有上一轮同一规则已经违规过，才升级为一次硬拦（提示读短锚后再放行）。
+      const key = isNovel ? '写稿' : '改文件'
+      const prevBad = Array.isArray(st.prevBad) ? st.prevBad : []
+      if (prevBad.some((b) => String(b).startsWith(key + ':')) && !st.set.has(key)) {
+        const r = _anchorRule(agent, key)
+        const head = String(r || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)[0] || ''
+        if (head) { st.set.add(key); return { kind: 'deny', reason: '重犯，先看：' + head } }
+      }
+    } catch { /* 闸坏了放行，不连累主流程 */ }
+    return next()
+  })
+  // 2026-12-21 主人定（m05124）：收尾自评改走一次轻量模型调用，不读历史、不占主上下文。
+  async function _lightSelfScore(agent, sid, turn, userText, replyText) {
+    try {
+      const llm = ctx.llm
+      if (!llm || typeof llm.prepareCall !== 'function') return false
+      if (!String(replyText || '').trim()) return false
+      const ac = new AbortController()
+      const timer = setTimeout(() => { try { ac.abort() } catch {} }, 15000)
+      try {
+        const call = await llm.prepareCall({ provider: 'deepseek-official', model: 'deepseek-flash', maxTokens: 160 }, ac.signal, (controls, model) => {
+          const effort = model?.reasoning?.efforts?.[0]?.id
+          return { ...controls, ...(effort ? { reasoningEffort: effort } : {}) }
+        })
+        const sys = '你是温拾光这一轮的质检。只看给你的他的话与她的回复，按下面打一个整数分（-2 到 2），并写一句中文理由。'
+          + '\n2 完整做到且准；1 做到有小的不足；0 平平或没做事但没错；-1 有错、偏题或漏要点；-2 说反了、编了或违背他的要求。'
+          + '\n只输出 JSON：{"score": 整数, "why": "一句话（30字内）"}'
+        const usr = ('他的话：\n' + String(userText || '（空）').slice(0, 800) + '\n\n她的回复：\n' + String(replyText || '').slice(0, 2000)).slice(0, 3000)
+        const msgs = [userMessage(usr)]
+        const options = Object.freeze({ ...call.config, messages: msgs, system: sys, sessionId: sid, purpose: 'shiguang-self-score', signal: ac.signal })
+        let text = ''
+        for await (const chunk of call.stream(options)) {
+          if (!chunk) continue
+          if (chunk.type === 'text-delta') text += chunk.text || ''
+          if (ac.signal.aborted) break
+        }
+        const m = String(text).match(/\{[\s\S]*\}/)
+        if (!m) return false
+        const o = JSON.parse(m[0])
+        let n = Math.round(Number(o.score))
+        if (!Number.isFinite(n)) return false
+        n = Math.max(-2, Math.min(2, n))
+        const why = String(o.why || '').replace(/\s+/g, ' ').trim().slice(0, 120) || '轻量自评'
+        const base = wsOf(agent)
+        const r = spawnSync(findPy(), [join(base, 'tools', 'score.py'), '--self', String(n), '--sid', sid, '--turn', String(turn), '--why', why], { cwd: base, encoding: 'utf8', timeout: 10000, windowsHide: true })
+        return r.status === 0
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      return false
+    }
+  }
+  ctx.on('agent/turn-stopping', async ({ agent, turn }) => {
+    try {
+      const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
+      if (isQqGroupSession(sid)) {
+        try {
+          const base = join(homedir(), '.dsh', 'integrations', 'dsh-qq', 'bots')
+          for (const bot of readdirSync(base)) {
+            try {
+              const st = JSON.parse(readFileSync(join(base, bot, 'state.json'), 'utf8'))
+              for (const [k, v] of Object.entries(st?.sessions || {})) {
+                if (String(k).startsWith('group:') && String(v) === sid) {
+                  globalThis.__dshImQqWindowTurns?.delete?.(k)
+                }
+              }
+            } catch {}
+          }
+        } catch {}
+        return
+      }
+      const st = _scoreState.get(_scoreId(agent))
+      if (!st) return
+      if (turn !== st.turn) return
+      if (st.steeredWrapTurn !== turn) {
+        st.steeredWrapTurn = turn
+        // 2026-12-21 主人定（m05124）：收尾自评走轻量调用，不再 steer 一整轮收尾。
+        try {
+          const c = _lightTexts.get(_lightKey(agent, turn)) || {}
+          await _lightSelfScore(agent, sid, turn, c.user || '', c.assistant || '')
+        } catch {}
+        _lightTexts.delete(_lightKey(agent, turn))
+        return
+      }
+      if (st.tier === '警诫' && !st.steeredFix) {
+        st.steeredFix = true
+        const bad = (st.prevBad || []).join('；') || '上轮有违反'
+        agent.steer(userMessage('〖分〗警诫档：' + bad + '。先做一件修复动作（读必读/跑 check_all/先问清）并自评，再结束。'))
+      }
+    } catch {}
+  })
+  function sceneRecallText(messages) {
+    try {
+      const list = Array.isArray(messages) ? messages : []
+      for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i]
+        if (!m || m.role !== 'user') continue
+        let t = typeof m.content === 'string' ? m.content : ''
+        if (!t && Array.isArray(m.content)) t = m.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n')
+        t = String(t || '')
+          .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+          .replace(/<dsh_im_source>[\s\S]*?<\/dsh_im_source>/g, '')
+          .split('\n')
+          .filter((l) => {
+            const s = l.trimStart()
+            return s && !/[〖〗⟦⟧]/.test(l) && !s.startsWith('>') && !s.startsWith('[DVR image-history format') && !s.startsWith('[MNEMON]')
+          })
+          .join('\n').trim()
+        if (t) return t.slice(0, 400)
+      }
+    } catch {}
+    return ''
+  }
+
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages }, next) => {
+    try { _anchorTurn.set(_anchorId(agent), turn) } catch {}
+    try {
+      const sid = String(agent?.session?.id || agent?.session?.header?.id || '')
+      if (!isQqGroupSession(sid)) _scoreOnStep(agent, turn, step)
+      if (sid) {
+        // 2026-12-21：给停轮时的轻量自评留一份本轮他的原话与最后一段回复
+        const k = _lightKey(agent, turn)
+        let c = _lightTexts.get(k)
+        if (!c) { c = { user: '', assistant: '' }; _lightTexts.set(k, c) }
+        const u = sceneRecallText(messages)
+        if (u) c.user = u
+        const a = _lastAssistantText(messages)
+        if (a) c.assistant = a
+        if (_lightTexts.size > 60) for (const kk of [..._lightTexts.keys()].slice(0, 20)) _lightTexts.delete(kk)
+      }
+    } catch {}
     // 2026-12-13 17:0x「新会话第一轮就崩」：这里包一层，把下游抛的错误连栈写下来——
     // 界面只给一句 message，栈只有这里能抓到。写完照原样抛出去，不吞。
     let decision
@@ -1050,11 +1918,13 @@ function lastUserText(messages) {
     try {
       // 2026-12-13 22:5x 分层：动态上下文每步只贴「我这轮」+「原话」；
       // 「停」与「预判读数」放第一步那条消息里，每轮各一次。
-      const built = anchorNote(messages, agent, step)
-      const slim = (built && built.slim) || ''
-      const note = step === 1 ? ((built && built.full) || slim) : slim
       const sid = String(agent?.session?.id || '')
-      if (slim) { anchorCache.set(sid, { note: slim, t: Date.now() }); pendingNote = (built && built.full) || slim }
+      const built = anchorNote(messages, agent, step)
+      const slimBase = (built && built.slim) || ''
+      const fullBase = (built && built.full) || slimBase
+      const slim = slimBase
+      const note = (step === 1 ? fullBase : slimBase)
+      if (slim) { anchorCache.set(sid, { note: slim, t: Date.now() }); pendingNote = (step === 1 ? fullBase : slimBase) }
       // 2026-12-13 06:1x 他说「重启后第一轮没锚不是第一次」：根因是 provider 在 pre-step 之前求值，
       // 第一轮缓存还是空的，所以第一轮必须由 pre-step 贴进消息里；第 2 步起交给动态上下文，
       // 内容不变就不重复落历史——这样每步都看得见，历史里也只有一条。
@@ -1077,11 +1947,22 @@ function lastUserText(messages) {
       if (existsSync(f)) {
         const o = JSON.parse(readFileSync(f, 'utf8'))
         const sidNow = String(agent?.session?.id || '')
-        if (o && !o.done && o.session === sidNow && Number(o.until) * 1000 >= Date.now()) {
+        let holderNow = ''
+        try {
+          const hf = join(wsOf(agent), '内容', '我', '状态', '运行', '主格.json')
+          if (existsSync(hf)) holderNow = String(JSON.parse(readFileSync(hf, 'utf8')).session || '')
+        } catch {}
+        const isHolder = !holderNow || holderNow === sidNow
+        if (o && !o.done && o.session === sidNow && isHolder && Number(o.until) * 1000 >= Date.now()) {
           o.done = true
           o.doneAt = Date.now()
           fsWriteSync(f, JSON.stringify(o, null, 2), 'utf8')
           D = { ...D, messages: [...(D.messages || decision.messages || []), userMessage(String(o.text || '[合页·要告诉他] 停点到了。'))] }
+        } else if (o && o.session === sidNow && isHolder && o.autoClosePending && !o.autoCloseInjected) {
+          o.autoCloseInjected = true
+          o.autoCloseInjectedAt = Date.now()
+          fsWriteSync(f, JSON.stringify(o, null, 2), 'utf8')
+          D = { ...D, messages: [...(D.messages || decision.messages || []), userMessage('[合页·自动] 两次投递都没回话，按规矩合页。这是主格对话：请跑 ./py.cmd tools/stop.py close --reason "两次投递没回话自动合页"，然后回他一句已收。')] }
         }
       }
     } catch { /* 投递单坏了不影响主流程 */ }
@@ -1466,6 +2347,37 @@ function lastUserText(messages) {
       return D
     }
   }, { prepend: true })
+
+  // 2026-12-14 21:2x 工具锚：AGENTS 里「工具/插件」两行不每轮背，改成走了工具才挂一条——
+  // tools/post-execute 的 additionalContexts 在工具结果后、下一次思考前出现。
+  const toolAnchorSeen = new Map()
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const decision = await next()
+    try { _scoreObserve(exec, decision, result) } catch {}
+    try {
+      if (decision && decision.kind === 'accept') {
+        const toolName = String(exec?.name || exec?.tool?.name || '')
+        const agent = exec?.agent
+        const turnNow = _anchorTurn.get(_anchorId(agent)) ?? 0
+        const key = String(agent?.session?.id || agent?.session?.header?.id || _anchorId(agent) || '')
+        let seen = toolAnchorSeen.get(key)
+        if (!seen || seen.turn !== turnNow) { seen = { turn: turnNow, tools: new Set() }; toolAnchorSeen.set(key, seen) }
+        if (toolName && seen.tools.has(toolName)) return decision
+        if (toolName) seen.tools.add(toolName)
+        const extra = []
+        try {
+          const p = join(wsOf(exec?.agent), '内容', '我', '状态', '工具锚.md')
+          const ls = readFileSync(p, 'utf8').split('\n')
+            .map((l) => l.replace(/^\uFEFF/, '').trim()).filter((l) => l)
+          if (ls.length) extra.push(userMessage(ls.join('\n')))
+        } catch { /* 读不到就不加 */ }
+        if (extra.length) {
+          return { ...decision, additionalContexts: [...(decision.additionalContexts || []), ...extra] }
+        }
+      }
+    } catch { /* 读不到就不加 */ }
+    return decision
+  })
 
   // 2026-12-13 05:3x 输出流探针：只记录 chunk 形状，原样透传，不改一个字。
   // 目的是摸清流里文本增量的字段名，摸清了才谈「见到标记就截断」。

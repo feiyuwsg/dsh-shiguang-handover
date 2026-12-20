@@ -1,19 +1,30 @@
 # dsh-shiguang-handover
 
-给 AI 一副不会忘的骨架。不联网，只读写工作区里的纯文本与 sqlite。
+给 AI 一副不会忘的骨架：交接、体检、锚与情绪账。不联网，只读写工作区里的纯文本与 sqlite。
 
-支持 DSH 0.2.0-rc.1 ~ 0.3.x（`engines.dsh`），2026-12-14 按 0.3.0-rc.1 核对过。
+支持 DSH 0.2.0-rc.1 ~ 0.3.x（`engines.dsh`），2026-12-21 按 0.3.0-rc.2 核对过。
 
-## 现在有什么（2026-12-14 核对过）
+## 现在有什么
 
-**一个入口 `index.js`，注册 16 个工具：**
+**一个入口 `index.js`，注册 15 个工具：**
 
 - 骨架：`persona_init`（装最小骨架）、`persona_handover`（改交接「现在」块）、`persona_check`（十二条体检）
 - 账：`persona_note`（往舱/情绪账追一条）、`persona_trail`（每轮兜底一行）、`persona_interest`（兴趣台账）、`persona_idle`（自主轮结论）
 - 情绪：`persona_mood`（统一入口）、`persona_mood_event`（轮内采样）、`persona_mood_judge / mine / grow / tomb / curve`
-- 找：`persona_recall`（舱里原话）、`persona_search`（交接/我此刻/清单/白名单里找）
+- 找：`persona_search`（交接/我此刻/清单/白名单里找）
 
 **外加一条自动通道**：`mood/index.js` 每轮扫会话证据，只有强信号才往 `内容/我/情绪/读数_插件自动.jsonl` 写一行；每轮还会把锚（`〖底子〗` `〖习惯〗` `〖我这轮〗` `〖落点〗` `〖停〗` `〖预判读数〗`）通过 `systemPrompt.context` 注入。
+
+## 0.10.0 更新（2026-12-21）
+
+原大包拆成独立插件，本包只留交接、体检、锚与情绪账；其余各自可单装：
+
+| 原来在这的内容 | 现在在哪 |
+|---|---|
+| 原话入舱、persona_recall、m3_search、场景卡与旧对话联想 | `dsh-shiguang-memory` |
+| QQ 群工具、群限制与路径隔离 | `dsh-shiguang-qq` |
+| 主格工具开关 | `dsh-shiguang-tools-lite` |
+| 工具失败指路、文件变动账 | `dsh-shiguang-worklog` |
 
 ## 0.3 更新（2026-12-14）
 
@@ -54,7 +65,7 @@ node _selftest_sediment.mjs # 沉淀层
 `config.nativeTools`：
 
 - `auto`（默认）＝先关；本机若检测到 `mnemon` 服务或 `tools/find.py`，也不算开——省描述是本机常态。
-- `on` ＝ 裸机/分发时用，`persona_recall`/`persona_search`/`persona_mood` 等会注册。
+- `on` ＝ 裸机/分发时用，`persona_search`/`persona_mood`/`persona_mood_event` 会注册。
 - `off` ＝ 强制关。
 
-这四段源码共约 10.8 千字符，注册了就要每轮随请求发一遍；0 调用不等于 0 成本。
+按需注册的源码一旦开启，就会每轮随请求发一遍；0 调用不等于 0 成本。

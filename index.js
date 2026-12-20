@@ -5,11 +5,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import * as cp from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 
 // 2026-12-13 06:3x：锚要用动态上下文（ctx.systemPrompt.context），必须在 inject 里声明这个服务，
 // 否则 ctx.systemPrompt 是取不到的，注册就静默失败、退回每步贴消息、历史里堆一串。
-export const inject = ['tools', 'systemPrompt'];
+export const inject = ['tools', 'systemPrompt', 'agents', 'llm'];
 
 // 情绪账（0.9.0 合并）：做坏了只是这一部分不动，骨架照常
 import { installMood } from './mood/index.js'
@@ -183,133 +183,6 @@ function replaceNowBlock(body, lines) {
   return blocks.join('\n');
 }
 
-const SPEECH_REL = path.join('内容', '我', '记忆', '原话.jsonl');
-const SPEECH_SKIP = /^(\[SCHEDULE REMINDER|<system-reminder>|Time sampled while preparing|MNEMON RUNTIME MEMORY SNAPSHOT|\[MNEMON\]|\[情绪账)/;
-
-// 2026-12-10 23:49 主人说「原话必须真在长」：他的话一进来就落一行，不靠我自觉去调 persona_note。
-/**
- * 2026-12-11：原话自动打域。域是 tags 的第一个值，recall 靠它加减分。
- * 没打域的行，域分永远不加不减——三条病里第一条就等于空转（踩过：六十八条全空）。
- * 只打粗域，判错了也不致命：域只是加减分，不删行。
- */
-function guessDomain(text) {
-  const s = String(text || '')
-  if (/插件|DSH|dsh|注入|STATE|舱|钩子|pre-step|补丁|预设|工具卡/.test(s)) return '插件'
-  if (/小说|章节|正文|稿子|人物|段落|写|读|文风|比喻|叙事/.test(s)) return '小说'
-  if (/吃|睡|饭|天气|身体|屋里|家里|出门|散步|累/.test(s)) return '生活'
-  return '其他'
-}
-
-function appendSpeech(session, event) {
-  try {
-    if (!event || event.type !== 'user/message') return;
-    const content = event.data ? event.data.content : null;
-    const parts = Array.isArray(content) ? content : typeof content === 'string' ? [{ type: 'text', text: content }] : [];
-    const text = parts
-      .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
-      .map((p) => p.text)
-      .join('\n')
-      .trim();
-    if (!text || SPEECH_SKIP.test(text)) return;
-    // 2026-12-11：锚和系统注入不是他说的，别进原话账。
-    // 踩过：〖锚·原话截取〗 被当成他的原话存了一行，以后召回会把它当他说的，正是串线的源头。
-    if (/[〖⟦]/.test(text) || text.startsWith('[')) return;
-    const base = session && session.header && session.header.cwd ? session.header.cwd : process.cwd();
-    const file = path.join(base, SPEECH_REL);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    // 去重：最后一行正好是同一句就跳过（回放／重复事件）
-    try {
-      const raw = fs.readFileSync(file, 'utf-8').trimEnd();
-      const idx = raw.lastIndexOf('\n');
-      const last = idx >= 0 ? raw.slice(idx + 1) : raw;
-      if (last) {
-        const o = JSON.parse(last);
-        if (o && o.text === text) return;
-      }
-    } catch { }
-    const p2 = (n) => String(n).padStart(2, '0');
-    const now = new Date(typeof event.time === 'number' ? event.time : Date.now());
-    const stamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}-${p2(now.getHours())}${p2(now.getMinutes())}`;
-    const row = {
-      id: `s-${stamp}-${String(Date.now()).slice(-3)}`,
-      t: `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())} ${p2(now.getHours())}:${p2(now.getMinutes())}:${p2(now.getSeconds())}`,
-      role: 'user',
-      text,
-      tags: [guessDomain(text)],
-      // 2026-12-13 17:3x 串线：原话账是全工作区共享的，不记会话就分不清谁说的。
-      sid: String((session && (session.id || (session.header && session.header.id))) || ''),
-    };
-    fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
-    pushToVault(base, text, now.getTime(), session);
-  } catch { }
-}
-
-// 2026-12-13 17:4x 文件变动账：只记我亲手改的文件（edit/write 成功），按时间追加；
-// 另生成一份「每文件只留最新」的索引。只记录，不做备份。
-const CHANGE_LOG = path.join('内容', '我', '状态', '日志', '文件变动.jsonl');
-const CHANGE_IDX = path.join('内容', '我', '状态', '日志', '文件变动_最新.md');
-function logFileChange(base, file, tool) {
-  try {
-    const abs = path.isAbsolute(file) ? file : path.join(base, file);
-    const rel = path.relative(base, abs).split(path.sep).join('/');
-    // 2026-12-13 17:5x 他说「覆盖所有进程和程序，凡是我动了代码的都要记」：
-    // 工作区外的（如 ~/.dsh、插件目录）也记，用绝对路径；只有本工具链之外的改法（脚本里写盘）这条钩子看不到。
-    const key = !rel || rel.startsWith('..') ? abs.split(path.sep).join('/') : rel;
-    if (!key) return;
-    const d = new Date();
-    const p2 = (n) => String(n).padStart(2, '0');
-    const t = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
-    const logPath = path.join(base, CHANGE_LOG);
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    // 2026-12-13 17:5x 他要的是「账本身」就按最近改排：同一文件只留一条、按时间倒序。
-    // 例：改 A → 改 B → 再改 A，顺序是 A、B。
-    let prev = [];
-    try {
-      prev = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean)
-        .map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean);
-    } catch { prev = []; }
-    const map = new Map(prev.map((r) => [r.file, r]));
-    map.set(rel, { t, file: rel, tool });
-    const list = [...map.values()].sort((a, b) => String(b.t).localeCompare(String(a.t)));
-    fs.writeFileSync(logPath, list.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
-    const body = `# 文件变动（每个文件只留最新一条，按最近改的排最前）\n\n共 ${list.length} 个文件。\n\n`
-      + list.map((r) => `- ${r.t}｜${r.file}（${r.tool}）`).join('\n') + '\n';
-    fs.writeFileSync(path.join(base, CHANGE_IDX), body, 'utf8');
-  } catch { /* 记不上就算了 */ }
-}
-
-// 2026-12-11：原话进账后立刻递进舱，毫秒级。
-// 为什么交给 Python：舱入库前要按标点切段、丢短段和工具快照段，那套规则在 vault_ingest 里，
-// JS 重写一遍必然漂移，哈希对不上就会同一句进两遍。插件只负责递话。
-// 红线：任何失败都只写日志，绝不抛错——这里一抛，整个 DSH 起不来。
-const PY_REL = ['dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe'];
-function pushToVault(base, text, t, session) {
-  try {
-    const py = process.env.DSH_PYTHON || path.join(process.env.USERPROFILE || '', '.dsh', ...PY_REL);
-    if (!py || !fs.existsSync(py)) return;
-    const script = path.join(base, 'tools', 'speech_to_vault.py');
-    if (!fs.existsSync(script)) return;
-    const sess = (session && (session.id || (session.header && session.header.id))) || '';
-    const child = cp.spawn(py, [script], {
-      cwd: base,
-      windowsHide: true,
-      creationflags: 0x08000000,   // CREATE_NO_WINDOW：不留黑窗
-      stdio: ['pipe', 'ignore', 'ignore'],
-      detached: true,
-    });
-    child.on('error', (e) => {
-      try {
-        fs.appendFileSync(path.join(base, '内容', '我', '状态', '舱写入失败.log'),
-          `${new Date().toISOString()} ｜ 拉不起来：${(e && e.message) || e}\n`, 'utf8');
-      } catch { }
-    });
-    try {
-      child.stdin.write(JSON.stringify({ t, sess, text }));
-      child.stdin.end();
-    } catch { }
-    if (typeof child.unref === 'function') child.unref();
-  } catch { }
-}
 
 const TRAIL_REL = path.join('内容', '我', '状态', '快照', '压缩痕迹.jsonl');
 const WATCH_RE = /^compaction\//;
@@ -362,7 +235,7 @@ function appendTrail(ctx, session, event) {
 // 按需注册（2026-12-07 P1-a）：本机已有 mnemon / tools/find.py 时，
 // recall/search/mood/mood_event 的描述每轮白占 1-2 千 token；裸机才注册。
 // 启动时判一次并缓存，不每轮探测环境。config.nativeTools = auto|on|off
-const NATIVE_TOOLS = new Set(['persona_mood_event', 'persona_recall', 'persona_search', 'persona_mood'])
+const NATIVE_TOOLS = new Set(['persona_mood_event', 'persona_search', 'persona_mood'])
 function decideNativeOff(ctx, config) {
   const mode = String((config && config.nativeTools) || 'auto').toLowerCase()
   if (mode === 'off') return true
@@ -377,7 +250,7 @@ function decideNativeOff(ctx, config) {
 export function apply(ctx, config) {
   try { installMood(ctx) } catch (err) { console.warn('[dsh-shiguang-handover] 情绪账没装上（骨架照常）：', err?.message ?? err) }
   const nativeOff = decideNativeOff(ctx, config)
-  if (nativeOff) console.warn('[dsh-shiguang-handover] 本机有检索：recall/search/mood/mood_event 不注册（省描述）')
+  if (nativeOff) console.warn('[dsh-shiguang-handover] 本机有检索：search/mood/mood_event 不注册（省描述）')
   // 工具定义归一：老写法把 render 放在顶层，宿主要求 output { schema, render }。
   // 统一在这里搬进 output，避免每个工具各写一遍。
   const registerTool = (definition) => {
@@ -391,56 +264,6 @@ export function apply(ctx, config) {
     return ctx.tools.register({ ...rest, output });
   };
 
-  // 2026-12-12 工具锚：只在工具失败时补一行指路，成功不打扰。
-  // 卡在 内容\我\岗位\工具坑.md，按工具名分节；这里只负责把人指过去。
-  const TOOL_SECTION = [
-    [/^(pwsh|bash|shell|powershell)$/i, 'pwsh（跑命令）'],
-    [/^read$/i, '读文件'],
-    [/^(write|edit)$/i, '写文件'],
-    [/^(dsh_browser_|browser)/i, '浏览器'],
-  ]
-  ctx.on('tools/post-execute', async (exec, result, next) => {
-    const decision = await next()
-    if (!decision || decision.kind !== 'accept') return decision
-    // 2026-12-13 17:4x 他要「一本文件变动时间记录」：只记我亲自改的文件（edit/write 成功），
-    // 追加到 jsonl（时间序），再按文件取最新覆盖成一份 md；只记录，不做备份。
-    try {
-      const toolName = String(exec?.name || exec?.tool?.name || '')
-      if ((toolName === 'edit' || toolName === 'write') && result?.isError !== true) {
-        const args = exec?.arguments || exec?.args || {}
-        const fp = String(args.file_path || args.path || '')
-        const base = String(
-          exec?.agent?.session?.header?.cwd || exec?.agent?.session?.cwd || exec?.session?.header?.cwd || process.cwd(),
-        )
-        if (fp && base) logFileChange(base, fp, toolName)
-      }
-    } catch { /* 记账失败不影响工具结果 */ }
-    if (decision.value !== undefined) return decision
-    try {
-      const blocks = decision.content || result?.content || []
-      const text = blocks
-        .filter((b) => b && b.type === 'text')
-        .map((b) => String(b.text || ''))
-        .join('\n')
-      const failed = result?.isError === true || /\[exit code: [1-9]\d*\]/.test(text)
-      if (!failed) return decision
-      const name = String(exec?.name || exec?.tool?.name || '')
-      let section = '通用'
-      for (const [re, sec] of TOOL_SECTION) {
-        if (re.test(name)) {
-          section = sec
-          break
-        }
-      }
-      const hint = {
-        type: 'text',
-        text: `\n〖工具〗 失败了。看 内容\\我\\岗位\\工具坑.md 的「${section}」→「下一步」，别原样重试。`,
-      }
-      return { ...decision, content: [...blocks, hint] }
-    } catch {
-      return decision
-    }
-  });
 
   ctx.effect(() =>
     registerTool({
@@ -480,7 +303,6 @@ export function apply(ctx, config) {
       },
     }),
   );
-
 
 
   // 0.7.0：自主轮两级（闲/升级）与兴趣台账
@@ -634,7 +456,6 @@ export function apply(ctx, config) {
     try {
       ctx.on('session/event', (session, event) => {
         appendTrail(ctx, session, event);
-        appendSpeech(session, event);
       });
     } catch (error) {
       try { ctx.logger.warn('persona trail hook: ' + (error && error.message ? error.message : error)); } catch { }
@@ -1062,132 +883,6 @@ export function apply(ctx, config) {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.appendFileSync(file, JSON.stringify(obj) + '\n', 'utf8');
         return { hit: true, state: 'hit', id: obj.id, label: obj.label, intensity: obj.intensity, why: r.why };
-      },
-    }),
-  );
-
-  ctx.effect(() =>
-    registerTool({
-      name: 'persona_recall',
-      description:
-        '按关键词在记忆舱（原话）和情绪账（读数）里找，返回带 id 与时间的原行，只读不写。可按域过滤、按时效降权、标出已被取代的旧行。',
-      parameters: {
-        type: 'object',
-        properties: {
-          target: { type: 'string', description: '工作目录，默认当前目录。' },
-          query: { type: 'string', description: '要找的词或短句。' },
-          kind: { type: 'string', description: 'speech / reading / both（默认 both）。' },
-          limit: { type: 'number', description: '最多几条（默认 10）。' },
-          domain: { type: 'string', description: '域：小说 / 插件 / 生活 / 其他。填了就只把该域排前面，别的域后排但不删。' },
-          freshDays: { type: 'number', description: '多少天内的算新鲜，超期的降权（不删）。' },
-        },
-        required: ['query'],
-        additionalProperties: false,
-      },
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            hits: { type: 'number' },
-            lines: { type: 'array', items: { type: 'string' } },
-          },
-          required: ['hits', 'lines'],
-          additionalProperties: false,
-        },
-        render: (_args, value) =>
-          textBlock(value.hits ? `找到 ${value.hits} 条：\n${value.lines.join('\n')}` : '没有找到（宁可说没找到，也不许替它编一条）'),
-      },
-      async execute(args) {
-        const target = resolveTarget(args.target);
-        const want = (args.kind || 'both').trim();
-        const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(args.limit, 50) : 10;
-        const q = (args.query || '').toLowerCase();
-        const domain = (args.domain || '').trim();
-        // 默认七天：不传也降权，否则「过期当现在」这条病等于没治；传 0 关掉
-        const freshDays = typeof args.freshDays === 'number' ? args.freshDays : 7;
-        const files = [];
-        if (want !== 'reading') files.push(path.join(target, '内容', '我', '记忆', '原话.jsonl'));
-        if (want !== 'speech') {
-          // 2026-12-10 23:49：读数分了三份，旧的停在 12-07，新的都写在 _判断 和 _信号 里，三份一起读
-          files.push(path.join(target, '内容', '我', '情绪', '读数_插件自动.jsonl'));
-          files.push(path.join(target, '内容', '我', '情绪', '读数_插件自动_判断.jsonl'));
-          files.push(path.join(target, '内容', '我', '情绪', '读数_插件自动_信号.jsonl'));
-        }
-        const rows = [];
-        for (const f of files) {
-          const raw = readIfExists(f);
-          if (!raw) continue;
-          for (const line of raw.split('\n')) {
-            if (!line.trim()) continue;
-            if (q && !line.toLowerCase().includes(q)) continue;
-            let o = null;
-            try { o = JSON.parse(line); } catch { }
-            rows.push({ line, o });
-          }
-        }
-        // 2026-12-11 21:42 缺口兜底：原话账只攒了后来这些，旧话在 舱/记忆舱.db 的 seg 表里。
-        // 只读补进来，不动任何写路径；查不到就不补，报错也不影响上面那几份。
-        try {
-          const dbPath = path.join(target, '舱', '记忆舱.db');
-          if (q && fs.existsSync(dbPath)) {
-            const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-            const db = new DatabaseSync(dbPath, { readOnly: true });
-            const rs = db.prepare('select id, t, role, text from seg where text like ? order by t desc limit ?')
-              .all('%' + q + '%', limit);
-            db.close();
-            for (const r of rs) {
-              const o = { id: 'seg:' + r.id, t: r.t, role: r.role, text: r.text };
-              rows.push({ line: JSON.stringify(o), o });
-            }
-          }
-        } catch { }
-        // 同一个事件在 _判断 和 _信号 里各有一行（id 相同），只留先读到的那份
-        const seenIds = new Set();
-        const uniq = [];
-        for (const r of rows) {
-          const k = r.o && r.o.id ? String(r.o.id) : r.line;
-          if (seenIds.has(k)) continue;
-          seenIds.add(k);
-          uniq.push(r);
-        }
-        // 墓碑行（删掉的记录留的痕）不是原话，不进召回
-        const alive = uniq.filter((r) => !(r.o && r.o.tomb))
-        // 2026-12-10 22:00 主人的三条病：域不分、多版本平权、过期当现在。
-        // 这里只降权不删除——历史还是历史，只是不再和现在平权。
-        const DOMAINS = ['小说', '插件', '生活', '其他'];
-        const replaced = new Set();
-        for (const r of alive) {
-          const tg = Array.isArray(r.o && r.o.tags) ? r.o.tags : [];
-          for (const t of tg) {
-            const m = /^取代\s*[:：]\s*(.+)$/.exec(String(t));
-            if (m) replaced.add(m[1].trim());
-          }
-        }
-        const now = Date.now();
-        const scored = alive.map((r) => {
-          const o = r.o || {};
-          const tg = Array.isArray(o.tags) ? o.tags : [];
-          const dom = tg.map((t) => String(t)).find((t) => DOMAINS.includes(t)) || '';
-          const rawT = o.t || o.at || o.when || '';
-          // 手标那份的 t 是毫秒数字，插件那两份是字符串时间
-          const ts = /^\d+$/.test(String(rawT)) ? Number(rawT) : Date.parse(String(rawT).replace(' ', 'T'));
-          const days = Number.isFinite(ts) ? (now - ts) / 86400000 : null;
-          let score = 0;
-          // 没打域的行不扣分：旧原话大多没标签，扣了等于把历史全压到后面
-          if (domain && dom) score += dom === domain ? 10 : -6;
-          if (replaced.has(String(o.id || ''))) score -= 5;
-          // 2026-12-11 主人定：不再按「七天内外」加减分，纯按时间戳排——越新越前，没有到第七天突然掉下去的跳变
-          return { line: r.line, dom, days, ts: Number.isFinite(ts) ? ts : 0, dead: replaced.has(String(o.id || '')), score };
-        });
-        scored.sort((a, b) => (b.score - a.score) || (b.ts - a.ts));
-        const out = scored.slice(0, limit).map((r) => {
-          const mark = [];
-          if (r.dom) mark.push(r.dom);
-          if (r.days !== null && r.days >= 7) mark.push(`${Math.floor(r.days)}天前`);
-          if (r.dead) mark.push('已被取代');
-          return (mark.length ? `[${mark.join('·')}] ` : '') + r.line;
-        });
-        return { hits: out.length, lines: out };
       },
     }),
   );
@@ -1647,5 +1342,95 @@ export function apply(ctx, config) {
       },
     }),
   );
+
+  // 2026-12-15：合页投递单跟随主格对话——发现投给当前主格会话的待投递/自动合页单，
+  // 用 DSH 自己的 agent.followup 把人叫起来，由主格对话自己执行合页，不再让停点闹钟会话代合。
+  ctx.effect(() => {
+    const mkMsg = (text) => Object.freeze({
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: String(text) }],
+      source: { kind: 'shiguang-stop-delivery' },
+    });
+    const same = (a, b) => {
+      const x = String(a || '').replace(/^session-/, '');
+      const y = String(b || '').replace(/^session-/, '');
+      return !!(x && y && x === y);
+    };
+    const tick = async () => {
+      let list = [];
+      try { list = (ctx.agents && typeof ctx.agents.list === 'function' && ctx.agents.list()) || []; } catch { return; }
+      for (const a of list) {
+        try {
+          const sidNow = String(a?.session?.id || a?.id || '');
+          const ws = a?.session?.header?.cwd || a?.session?.cwd;
+          if (!sidNow || !ws) continue;
+          const dir = path.join(ws, '内容', '我', '状态', '运行');
+          // 2026-12-17：合页提醒投递单单独走一份，插件接走才算送达，并把回执写进合页提醒送达.jsonl。
+          const askF = path.join(dir, '合页提醒投递.json');
+          if (fs.existsSync(askF)) {
+            try {
+              const ao = JSON.parse(fs.readFileSync(askF, 'utf8'));
+              let holderAsk = '';
+              try {
+                const hf = path.join(dir, '主格.json');
+                if (fs.existsSync(hf)) holderAsk = String(JSON.parse(fs.readFileSync(hf, 'utf8')).session || '');
+              } catch {}
+              if (ao && !ao.done && same(ao.session, sidNow) && (!holderAsk || same(holderAsk, sidNow)) && Number(ao.until) * 1000 >= Date.now()) {
+                ao.done = true; ao.deliveredAt = Date.now(); ao.via = 'followup';
+                fs.writeFileSync(askF, JSON.stringify(ao, null, 2), 'utf8');
+                try {
+                  await a.followup(mkMsg(String(ao.text || '[合页·提醒] 到停点了，告诉他应该合页了；如果他说合页，就在交接里记一行已收，把今天这页合上，今天不再提醒。')));
+                  try {
+                    fs.appendFileSync(path.join(dir, '合页提醒送达.jsonl'),
+                      JSON.stringify({ t: new Date().toISOString(), session: sidNow, text: String(ao.text || '').slice(0, 80) }) + '\n', 'utf8');
+                  } catch {}
+                } catch (e) {
+                  ao.done = false; ao.deliveredAt = 0; ao.via = '';
+                  try { fs.writeFileSync(askF, JSON.stringify(ao, null, 2), 'utf8'); } catch {}
+                }
+              }
+            } catch {}
+          }
+          const f = path.join(dir, '停点投递.json');
+          if (!fs.existsSync(f)) continue;
+          const o = JSON.parse(fs.readFileSync(f, 'utf8'));
+          let holderNow = '';
+          try {
+            const hf = path.join(dir, '主格.json');
+            if (fs.existsSync(hf)) holderNow = String(JSON.parse(fs.readFileSync(hf, 'utf8')).session || '');
+          } catch {}
+          if (holderNow && !same(holderNow, sidNow)) continue;
+          const now = Date.now();
+          if (o && !o.done && same(o.session, sidNow) && Number(o.until) * 1000 >= now) {
+            o.done = true;
+            o.doneAt = now;
+            o.via = 'followup';
+            fs.writeFileSync(f, JSON.stringify(o, null, 2), 'utf8');
+            try {
+              await a.followup(mkMsg(String(o.text || '[合页·要告诉他] 停点到了。')));
+            } catch (e) {
+              o.done = false;
+              delete o.via;
+              try { fs.writeFileSync(f, JSON.stringify(o, null, 2), 'utf8'); } catch {}
+            }
+          } else if (o && same(o.session, sidNow) && o.autoClosePending && !o.autoCloseInjected) {
+            o.autoCloseInjected = true;
+            o.autoCloseInjectedAt = now;
+            fs.writeFileSync(f, JSON.stringify(o, null, 2), 'utf8');
+            try {
+              await a.followup(mkMsg('[合页·自动] 两次投递都没回话，按规矩合页。这是主格对话：请跑 ./py.cmd tools/stop.py close --reason "两次投递没回话自动合页"，然后回他一句已收。'));
+            } catch (e) {
+              o.autoCloseInjected = false;
+              try { fs.writeFileSync(f, JSON.stringify(o, null, 2), 'utf8'); } catch {}
+            }
+          }
+        } catch {}
+      }
+    };
+    const iv = setInterval(() => { tick().catch(() => {}); }, 15000);
+    return () => clearInterval(iv);
+  });
+
 
 }
