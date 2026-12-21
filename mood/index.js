@@ -22,7 +22,7 @@ import { speakerTag, tagsLine } from './labels.js'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { randomUUID, createHash } from 'node:crypto'
-import { judgeTurn, impactOf, controlOf, DEFAULT_W, correctionSignal, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, asksAtEnd, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive, uncertaintyOf, pressOf, classifyTier, tierAction, relationOf, rollbackOf, RELATION_ACTIONS, touchesHardZone, claimShape, claimIntensity, strengthOf } from './logic.js'
+import { judgeTurn, impactOf, controlOf, DEFAULT_W, correctionSignal, stepState, renderState, pickBecause, pickObject, toneOf, pickMine, pickWeak, asksAtEnd, classifySentence, mineSentences, promote, skeletonRow, summarizeWeek, renderWeekly, decideStop, keepDescriptive, uncertaintyOf, pressOf, classifyTier, tierAction, relationOf, rollbackOf, RELATION_ACTIONS, touchesHardZone, claimShape, claimIntensity, strengthOf, isTopLevelToolExec } from './logic.js'
 import { hisWords, normForCompare, pickByCount, renderSediment, WHOLE_MAX } from './sediment.js'
 import { isSelfWakeText, pickLatestMainSpeech } from './privateroom.js'
 
@@ -2355,6 +2355,9 @@ function lastUserText(messages) {
     const decision = await next()
     try { _scoreObserve(exec, decision, result) } catch {}
     try {
+      // PTC 内层子调用（callId 与 rootCallId 不同）不单独注入工具锚；
+      // 只按模型看见的顶层工具记一次，避免一次 run_code 里连贴多条。
+      if (!isTopLevelToolExec(exec)) return decision
       if (decision && decision.kind === 'accept') {
         const toolName = String(exec?.name || exec?.tool?.name || '')
         const agent = exec?.agent

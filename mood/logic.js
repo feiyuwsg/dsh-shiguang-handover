@@ -655,3 +655,11 @@ export function claimIntensity({ v = 0, a = 0.3, d = 0, press = 0, jump = 0 } = 
   if (Math.abs(Number(jump)) > 0.35) x = Math.max(x, 0.6)
   return +x.toFixed(3)
 }
+
+/** 工具锚只跟模型看见的顶层工具走；run_code 里的 PTC 子调用不再各算一次。 */
+export function isTopLevelToolExec(exec) {
+  if (!exec) return false
+  const callId = String(exec.callId || '')
+  const rootCallId = String(exec.rootCallId || '')
+  return !(callId && rootCallId && callId !== rootCallId)
+}

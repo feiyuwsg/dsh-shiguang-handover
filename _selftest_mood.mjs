@@ -1,5 +1,6 @@
 import { touchesHardZone, toneOf, pickMine, judgeTurn, renderLine, summarizeWeek, renderWeekly, stepState, renderState, pickBecause, pickObject, classifySentence, mineSentences, promote, asksAtEnd, controlOf, isCorrection, DIR, pressOf, classifyTier, uncertaintyOf, tierAction, impactOf, claimShape, claimIntensity } from './mood/logic.js'
 import { speakerTag, parseTag, tagsLine, kindOf } from './mood/labels.js'
+import { isTopLevelToolExec } from './mood/logic.js'
 
 let fail = 0
 function eq(label, got, want) {
@@ -179,6 +180,11 @@ eq('认-缺对象算未认', claimShape('我有点烦。').claim, 'quiet')
 eq('认-无自陈句', claimShape('改好了，单测通过。').claim, 'quiet')
 eq('强度-按 v 算', claimIntensity({ v: -0.61, a: 0.3, d: 0, press: 0.2 }), 0.61)
 eq('强度-跳变抬到中强', claimIntensity({ v: 0.02, a: 0.3, d: 0, press: 0.1, jump: -0.4 }), 0.6)
+
+// 2026-12-21 PTC 一次 run_code 内的子调用不应各贴一条工具锚
+eq('工具锚-顶层调用', isTopLevelToolExec({ callId: 'call_1', rootCallId: 'call_1' }), true)
+eq('工具锚-缺 rootCallId 的旧形状', isTopLevelToolExec({ callId: 'call_1' }), true)
+eq('工具锚-PTC 子调用跳过', isTopLevelToolExec({ callId: 'call_1:ptc:2', rootCallId: 'call_1' }), false)
 
 console.log(fail === 0 ? 'SELFTEST PASS' : `SELFTEST FAIL ${fail}`)
 process.exit(fail === 0 ? 0 : 1)
